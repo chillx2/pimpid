@@ -1,0 +1,10 @@
+/target/
+/dist/
+/*.old.exe
+/*.new.exe
+/*.tmp
+/*.update.exe
+/pimpid.exe
+/Pimpid-Setup.exe
+/dict/user_en.txt
+/dict/user_th.txt

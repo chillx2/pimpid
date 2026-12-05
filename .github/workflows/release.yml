@@ -1,0 +1,72 @@
+name: Build & Publish Pimpid Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "เลขเวอร์ชันที่ต้องการปล่อย (เช่น 0.2.0)"
+        required: true
+        default: "0.2.0"
+      release_notes:
+        description: "รายละเอียดการอัปเดตที่จะแสดงแจ้งเตือนให้เพื่อนๆ เห็น"
+        required: false
+        default: "ปรับปรุงประสิทธิภาพและเพิ่มคลังคำศัพท์ใหม่"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build Windows Installer & Portable EXE
+    runs-on: windows-latest
+    env:
+      CARGO_TERM_COLOR: always
+      PIMPID_GITHUB_REPO: ${{ github.repository }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Determine release version & sync Cargo.toml
+        id: meta
+        shell: pwsh
+        run: |
+          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            $ver = "${{ inputs.version }}".Trim().TrimStart('v', 'V')
+          } else {
+            $ver = "${{ github.ref_name }}".Trim().TrimStart('v', 'V')
+          }
+          $tag = "v$ver"
+          Write-Output "version=$ver" >> $env:GITHUB_OUTPUT
+          Write-Output "tag=$tag" >> $env:GITHUB_OUTPUT
+
+          $cargoPath = "Cargo.toml"
+          $raw = Get-Content $cargoPath -Raw
+          $updated = [regex]::Replace($raw, '(?m)^version\s*=\s*"[^"]+"', "version = `"$ver`"", 1)
+          Set-Content -Path $cargoPath -Value $updated -Encoding UTF8
+
+      - name: Run automated unit tests
+        run: cargo test
+
+      - name: Build pimpid.exe and Pimpid-Setup.exe
+        shell: pwsh
+        run: ./build-installer.ps1 -GithubRepo "${{ github.repository }}"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: Pimpid (พิมพ์ผิด) v${{ steps.meta.outputs.version }}
+          body: ${{ inputs.release_notes }}
+          draft: false
+          prerelease: false
+          generate_release_notes: true
+          files: |
+            dist/Pimpid-Setup.exe
+            dist/pimpid.exe

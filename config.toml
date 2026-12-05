@@ -1,0 +1,64 @@
+# =========================================================
+# Pimpid (พิมพ์ผิด) Configuration File (Windows 10/11)
+# แก้ไขค่าต่างๆ แล้วคลิกขวาที่ไอคอน Pimpid > โหลดตั้งค่าและพจนานุกรมใหม่
+# =========================================================
+
+# โหมดเริ่มต้น: "auto" | "manual" | "disabled"
+mode = "auto"
+
+[threshold]
+# ความยาวตัวอักษรขั้นต่ำและสูงสุดที่จะเริ่มตรวจสลับภาษาอัตโนมัติ
+min_chars = 3
+max_chars = 8
+
+[distance]
+# ค่าน้ำหนักความคลาดเคลื่อนตามกายภาพแป้นพิมพ์ (ยิ่งน้อย = ยิ่งอนุโลมว่ากดพลาดในภาษาเดิม)
+adjacent_column = 0.15
+shift_mismatch = 0.40
+substitution = 1.00
+quota_per_char = 0.12
+
+[osd]
+# แถบแจ้งเตือนจิ๋วแบบโปร่งใส ไม่แย่งโฟกัส (Mini OSD)
+enabled = true
+show_on_auto = true
+show_on_manual = true
+show_on_mode_toggle = true
+# ตำแหน่งแสดงผล: "caret" (ใกล้เคอร์เซอร์พิมพ์งาน) | "bottom-right" (มุมขวาล่างเหนือ Taskbar)
+position = "caret"
+duration_ms = 1600
+opacity = 235
+
+[guards]
+# ข้ามการทำงานอัตโนมัติเมื่อเปิดเกมหรือแอปแบบไร้ขอบเต็มจอ (Fullscreen)
+skip_fullscreen_apps = true
+# ข้ามคำที่มีลักษณะเป็นตัวแปรโค้ด/อีเมล/URL เช่น user_id, @, ://
+skip_code_identifiers = true
+# เรียนรู้คำภาษาอังกฤษใหม่ลง dict/user_en.txt เมื่อพิมพ์แล้วเคาะวรรคพิมพ์คำต่อไปโดยไม่ลบแก้
+auto_learn_english = true
+# รายชื่อโปรเซสที่ยกเว้นไม่ให้ Pimpid เข้าไปสลับภาษา (ไม่ต้องใส่นามสกุล .exe)
+excluded_processes = [
+    "cmd",
+    "powershell",
+    "pwsh",
+    "windowsterminal",
+    "wezterm-gui",
+    "alacritty",
+    "keepass",
+    "keepassxc",
+    "1password",
+    "bitwarden",
+]
+
+[app_rules]
+# กฎการนับตัวอักษรไทยบนหน้าจอ (WTT 2.0): "none" | "block" | "replace"
+default_sequence_rule = "none"
+replace_apps = ["winword", "excel", "powerpnt", "mspub"]
+block_apps = ["notepad", "wordpad"]
+
+[updater]
+# ตรวจสอบอัปเดตอัตโนมัติจาก GitHub Releases และเด้งแจ้งเตือนมุมขวาล่างเมื่อมีเวอร์ชันใหม่
+auto_check = true
+check_interval_hours = 6
+# รูปแบบ "ชื่อผู้ใช้GitHub/ชื่อRepository"
+github_repo = "chillx2/pimpid"
