@@ -1,0 +1,826 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Pimpid (พิมพ์ผิด) — โปรแกรมแก้พิมพ์ผิดภาษา ไทย ↔ อังกฤษ อัตโนมัติสำหรับ Windows</title>
+  <meta name="description" content="Pimpid (พิมพ์ผิด) โปรแกรมฟรี Open Source พัฒนาด้วย Rust สำหรับ Windows 10/11 แก้พิมพ์ผิดลืมเปลี่ยนภาษา ไทย ↔ อังกฤษ อัตโนมัติ เบาเครื่อง ไม่หน่วง พร้อมอัปเดตอัตโนมัติ" />
+  <link rel="icon" type="image/png" href="assets/logo.png" />
+  <link rel="shortcut icon" href="assets/pimpid.ico" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=Noto+Sans+Thai:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <style>
+    :root {
+      --bg: #0b1120;
+      --surface: #111827;
+      --surface-soft: rgba(30, 41, 59, 0.55);
+      --border: rgba(148, 163, 184, 0.14);
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --indigo: #3b82f6;
+      --emerald: #10b981;
+      --emerald-bright: #34d399;
+      --amber: #f59e0b;
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    html {
+      scroll-behavior: smooth;
+    }
+
+    body {
+      font-family: "Noto Sans Thai", "Inter", "Segoe UI", system-ui, -apple-system, sans-serif;
+      background-color: var(--bg);
+      color: var(--text);
+      line-height: 1.65;
+      -webkit-font-smoothing: antialiased;
+      overflow-x: hidden;
+    }
+
+    /* Subtle ambient glow matching Pimpid's A (blue) <-> ก (emerald) logo */
+    .ambient-bg {
+      position: fixed;
+      inset: 0;
+      pointer-events: none;
+      z-index: -1;
+      background:
+        radial-gradient(620px circle at 18% 12%, rgba(59, 130, 246, 0.13), transparent 60%),
+        radial-gradient(580px circle at 84% 18%, rgba(16, 185, 129, 0.12), transparent 60%);
+    }
+
+    .container {
+      max-width: 1060px;
+      margin: 0 auto;
+      padding: 0 24px;
+    }
+
+    a {
+      color: inherit;
+      text-decoration: none;
+    }
+
+    /* Navbar */
+    header {
+      position: sticky;
+      top: 0;
+      z-index: 50;
+      backdrop-filter: blur(14px);
+      -webkit-backdrop-filter: blur(14px);
+      background: rgba(11, 17, 32, 0.78);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .nav {
+      height: 68px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      font-weight: 700;
+      font-size: 1.08rem;
+      letter-spacing: -0.01em;
+    }
+
+    .brand img {
+      width: 34px;
+      height: 34px;
+      border-radius: 9px;
+      box-shadow: 0 4px 14px rgba(16, 185, 129, 0.22);
+    }
+
+    .brand span.sub {
+      color: var(--muted);
+      font-weight: 500;
+      font-size: 0.92rem;
+    }
+
+    .nav-links {
+      display: flex;
+      align-items: center;
+      gap: 24px;
+      font-size: 0.93rem;
+      color: var(--muted);
+    }
+
+    .nav-links a:hover {
+      color: var(--text);
+    }
+
+    .nav-cta {
+      padding: 8px 16px;
+      border-radius: 10px;
+      background: rgba(16, 185, 129, 0.14);
+      border: 1px solid rgba(16, 185, 129, 0.35);
+      color: var(--emerald-bright);
+      font-weight: 600;
+      font-size: 0.88rem;
+      transition: all 0.2s ease;
+    }
+
+    .nav-cta:hover {
+      background: var(--emerald);
+      color: #06281e;
+    }
+
+    /* Hero */
+    .hero {
+      padding: 72px 0 56px;
+      display: grid;
+      grid-template-columns: 1.08fr 0.92fr;
+      gap: 44px;
+      align-items: center;
+    }
+
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 5px 13px;
+      border-radius: 999px;
+      background: rgba(59, 130, 246, 0.11);
+      border: 1px solid rgba(59, 130, 246, 0.28);
+      color: #93c5fd;
+      font-size: 0.83rem;
+      font-weight: 500;
+      margin-bottom: 18px;
+    }
+
+    .pill-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--emerald-bright);
+      box-shadow: 0 0 8px var(--emerald);
+    }
+
+    h1 {
+      font-size: clamp(2.1rem, 4.2vw, 3rem);
+      font-weight: 800;
+      line-height: 1.2;
+      letter-spacing: -0.025em;
+      margin-bottom: 18px;
+    }
+
+    .gradient-text {
+      background: linear-gradient(135deg, #60a5fa 0%, #34d399 100%);
+      -webkit-background-clip: text;
+      -webkit-text-fill-color: transparent;
+      background-clip: text;
+    }
+
+    .hero-desc {
+      color: var(--muted);
+      font-size: 1.05rem;
+      margin-bottom: 28px;
+      max-width: 520px;
+    }
+
+    .hero-actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+      margin-bottom: 16px;
+    }
+
+    .btn-primary {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      padding: 14px 24px;
+      border-radius: 12px;
+      background: linear-gradient(135deg, #10b981 0%, #059669 100%);
+      color: #ffffff;
+      font-weight: 700;
+      font-size: 1rem;
+      box-shadow: 0 10px 28px rgba(16, 185, 129, 0.28);
+      transition: transform 0.16s ease, box-shadow 0.16s ease;
+    }
+
+    .btn-primary:hover {
+      transform: translateY(-2px);
+      box-shadow: 0 14px 34px rgba(16, 185, 129, 0.38);
+    }
+
+    .btn-secondary {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 14px 20px;
+      border-radius: 12px;
+      background: var(--surface-soft);
+      border: 1px solid var(--border);
+      color: var(--text);
+      font-weight: 600;
+      font-size: 0.96rem;
+      transition: background 0.16s ease, border-color 0.16s ease;
+    }
+
+    .btn-secondary:hover {
+      background: rgba(30, 41, 59, 0.9);
+      border-color: rgba(148, 163, 184, 0.32);
+    }
+
+    .hero-meta {
+      font-size: 0.84rem;
+      color: var(--muted);
+      display: flex;
+      flex-wrap: wrap;
+      gap: 14px;
+    }
+
+    /* Interactive Demo Card */
+    .demo-card {
+      background: linear-gradient(180deg, rgba(17, 24, 39, 0.92), rgba(15, 23, 42, 0.96));
+      border: 1px solid rgba(148, 163, 184, 0.2);
+      border-radius: 20px;
+      padding: 24px;
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.45);
+      position: relative;
+    }
+
+    .demo-topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 18px;
+      font-size: 0.82rem;
+      color: var(--muted);
+    }
+
+    .dots {
+      display: flex;
+      gap: 6px;
+    }
+
+    .dots span {
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background: rgba(148, 163, 184, 0.25);
+    }
+
+    .demo-screen {
+      background: #090e1a;
+      border: 1px solid rgba(148, 163, 184, 0.14);
+      border-radius: 14px;
+      padding: 20px;
+      min-height: 148px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+    }
+
+    .demo-lang-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 0.8rem;
+      color: var(--muted);
+      margin-bottom: 10px;
+    }
+
+    .lang-badge {
+      padding: 2px 9px;
+      border-radius: 6px;
+      font-weight: 700;
+      font-size: 0.75rem;
+      letter-spacing: 0.04em;
+    }
+
+    .lang-en {
+      background: rgba(59, 130, 246, 0.18);
+      color: #60a5fa;
+    }
+
+    .lang-th {
+      background: rgba(16, 185, 129, 0.18);
+      color: #34d399;
+    }
+
+    .demo-text {
+      font-size: 1.65rem;
+      font-weight: 700;
+      letter-spacing: 0.01em;
+      min-height: 44px;
+      display: flex;
+      align-items: center;
+    }
+
+    .cursor {
+      display: inline-block;
+      width: 2.5px;
+      height: 1.4em;
+      background: var(--emerald-bright);
+      margin-left: 3px;
+      animation: blink 1s step-end infinite;
+    }
+
+    @keyframes blink {
+      50% { opacity: 0; }
+    }
+
+    .mini-osd {
+      margin-top: 14px;
+      display: inline-flex;
+      align-items: center;
+      gap: 9px;
+      padding: 7px 12px;
+      border-radius: 10px;
+      background: rgba(15, 23, 42, 0.95);
+      border: 1px solid rgba(52, 211, 153, 0.35);
+      font-size: 0.82rem;
+      color: #e2e8f0;
+      opacity: 0;
+      transform: translateY(4px);
+      transition: opacity 0.22s ease, transform 0.22s ease;
+      align-self: flex-start;
+    }
+
+    .mini-osd.visible {
+      opacity: 1;
+      transform: translateY(0);
+    }
+
+    .mini-osd-tag {
+      padding: 1px 6px;
+      border-radius: 5px;
+      background: var(--emerald);
+      color: #06281e;
+      font-weight: 800;
+      font-size: 0.72rem;
+    }
+
+    .demo-presets {
+      margin-top: 14px;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+
+    .preset-btn {
+      cursor: pointer;
+      border: 1px solid var(--border);
+      background: rgba(30, 41, 59, 0.55);
+      color: var(--muted);
+      padding: 6px 11px;
+      border-radius: 8px;
+      font-family: inherit;
+      font-size: 0.8rem;
+      transition: all 0.15s ease;
+    }
+
+    .preset-btn:hover,
+    .preset-btn.active {
+      color: var(--text);
+      border-color: rgba(52, 211, 153, 0.45);
+      background: rgba(16, 185, 129, 0.12);
+    }
+
+    /* Sections */
+    section {
+      padding: 46px 0;
+    }
+
+    .section-title {
+      font-size: 1.55rem;
+      font-weight: 700;
+      margin-bottom: 8px;
+      letter-spacing: -0.015em;
+    }
+
+    .section-sub {
+      color: var(--muted);
+      font-size: 0.96rem;
+      margin-bottom: 28px;
+    }
+
+    .grid-3 {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 18px;
+    }
+
+    .card {
+      background: var(--surface-soft);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 22px;
+      transition: border-color 0.2s ease, transform 0.2s ease;
+    }
+
+    .card:hover {
+      border-color: rgba(148, 163, 184, 0.3);
+      transform: translateY(-2px);
+    }
+
+    .card-icon {
+      width: 40px;
+      height: 40px;
+      border-radius: 10px;
+      display: grid;
+      place-items: center;
+      font-size: 1.2rem;
+      margin-bottom: 14px;
+      background: rgba(59, 130, 246, 0.14);
+      border: 1px solid rgba(59, 130, 246, 0.25);
+    }
+
+    .card-icon.green {
+      background: rgba(16, 185, 129, 0.14);
+      border-color: rgba(16, 185, 129, 0.25);
+    }
+
+    .card-icon.amber {
+      background: rgba(245, 158, 11, 0.14);
+      border-color: rgba(245, 158, 11, 0.25);
+    }
+
+    .card h3 {
+      font-size: 1.05rem;
+      font-weight: 700;
+      margin-bottom: 8px;
+    }
+
+    .card p {
+      color: var(--muted);
+      font-size: 0.92rem;
+    }
+
+    /* Two-column Install & Hotkeys */
+    .grid-2 {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 20px;
+    }
+
+    .steps-list {
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    .step-item {
+      display: flex;
+      gap: 14px;
+      align-items: flex-start;
+    }
+
+    .step-num {
+      flex-shrink: 0;
+      width: 28px;
+      height: 28px;
+      border-radius: 8px;
+      background: rgba(16, 185, 129, 0.16);
+      border: 1px solid rgba(16, 185, 129, 0.35);
+      color: var(--emerald-bright);
+      font-weight: 700;
+      font-size: 0.85rem;
+      display: grid;
+      place-items: center;
+      margin-top: 2px;
+    }
+
+    .smartscreen-note {
+      margin-top: 16px;
+      padding: 13px 15px;
+      border-radius: 12px;
+      background: rgba(245, 158, 11, 0.08);
+      border: 1px solid rgba(245, 158, 11, 0.28);
+      font-size: 0.87rem;
+      color: #fde68a;
+    }
+
+    .hotkey-list {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .hotkey-row {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 14px;
+      padding-bottom: 12px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .hotkey-row:last-child {
+      padding-bottom: 0;
+      border-bottom: none;
+    }
+
+    kbd {
+      display: inline-block;
+      padding: 4px 9px;
+      border-radius: 7px;
+      background: #090e1a;
+      border: 1px solid rgba(148, 163, 184, 0.3);
+      font-family: "Inter", monospace;
+      font-size: 0.82rem;
+      font-weight: 600;
+      color: #e2e8f0;
+      white-space: nowrap;
+    }
+
+    .hotkey-desc {
+      font-size: 0.9rem;
+      color: var(--muted);
+      text-align: right;
+    }
+
+    /* Footer */
+    footer {
+      margin-top: 32px;
+      padding: 28px 0 44px;
+      border-top: 1px solid var(--border);
+      color: var(--muted);
+      font-size: 0.86rem;
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 14px;
+    }
+
+    footer a {
+      color: #cbd5e1;
+      text-decoration: underline;
+      text-underline-offset: 3px;
+    }
+
+    footer a:hover {
+      color: var(--emerald-bright);
+    }
+
+    @media (max-width: 880px) {
+      .hero {
+        grid-template-columns: 1fr;
+        padding-top: 44px;
+      }
+      .grid-3, .grid-2 {
+        grid-template-columns: 1fr;
+      }
+      .nav-links {
+        display: none;
+      }
+      .hotkey-row {
+        flex-direction: column;
+      }
+      .hotkey-desc {
+        text-align: left;
+      }
+    }
+  </style>
+</head>
+<body>
+  <div class="ambient-bg"></div>
+
+  <header>
+    <div class="container nav">
+      <a href="#" class="brand">
+        <img src="assets/logo.png" alt="Pimpid Logo" />
+        <span>Pimpid <span class="sub">(พิมพ์ผิด)</span></span>
+      </a>
+      <nav class="nav-links">
+        <a href="#features">จุดเด่น</a>
+        <a href="#guide">วิธีติดตั้งและปุ่มลัด</a>
+        <a href="https://github.com/chillx2/pimpid" target="_blank" rel="noopener">GitHub</a>
+      </nav>
+      <a class="nav-cta" href="https://github.com/chillx2/pimpid/releases/latest/download/Pimpid-Setup.exe">
+        ดาวน์โหลดฟรี
+      </a>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- Hero -->
+    <section class="hero">
+      <div>
+        <div class="pill">
+          <span class="pill-dot"></span>
+          <span id="version-pill">เวอร์ชันล่าสุด v0.1.0 • Windows 10 / 11</span>
+        </div>
+        <h1>
+          ลืมเปลี่ยนภาษา?<br />
+          ให้ <span class="gradient-text">Pimpid</span> แก้ให้ทันที
+        </h1>
+        <p class="hero-desc">
+          โปรแกรมแก้พิมพ์ผิดภาษา <strong>ไทย ↔ อังกฤษ</strong> อัตโนมัติ เขียนด้วยภาษา Rust
+          เบาเครื่อง ไม่หน่วงคีย์บอร์ด รองรับ LINE, Discord, เบราว์เซอร์, Word และ VS Code
+          พร้อมระบบแจ้งเตือนอัปเดตในคลิกเดียว
+        </p>
+        <div class="hero-actions">
+          <a class="btn-primary" id="download-btn" href="https://github.com/chillx2/pimpid/releases/latest/download/Pimpid-Setup.exe">
+            ⬇ ดาวน์โหลด Pimpid-Setup.exe
+          </a>
+          <a class="btn-secondary" href="https://github.com/chillx2/pimpid" target="_blank" rel="noopener">
+            ซอร์สโค้ดบน GitHub
+          </a>
+        </div>
+        <div class="hero-meta">
+          <span>✓ ฟรี 100% (MIT Open Source)</span>
+          <span>✓ ไม่ต้องใช้สิทธิ์ Admin</span>
+          <span>✓ อัปเดตอัตโนมัติ</span>
+        </div>
+      </div>
+
+      <!-- Interactive Typing Demo -->
+      <div class="demo-card">
+        <div class="demo-topbar">
+          <div class="dots"><span></span><span></span><span></span></div>
+          <span>จำลองการทำงานจริง (Live Demo)</span>
+        </div>
+        <div class="demo-screen">
+          <div>
+            <div class="demo-lang-row">
+              <span>สถานะแป้นพิมพ์:</span>
+              <span id="demo-lang" class="lang-badge lang-en">EN</span>
+            </div>
+            <div class="demo-text">
+              <span id="demo-output"></span><span class="cursor"></span>
+            </div>
+          </div>
+          <div id="demo-osd" class="mini-osd">
+            <span class="mini-osd-tag">AUTO</span>
+            <span id="demo-osd-text">l;ylfu → สวัสดี</span>
+          </div>
+        </div>
+        <div class="demo-presets">
+          <button class="preset-btn active" data-idx="0">l;ylfu → สวัสดี</button>
+          <button class="preset-btn" data-idx="1">rb,rNzbf → พิมพ์ผิด</button>
+          <button class="preset-btn" data-idx="2">แนพพำแะ → correct</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Features -->
+    <section id="features">
+      <h2 class="section-title">ออกแบบมาเพื่อ Windows ยุคใหม่</h2>
+      <p class="section-sub">เรียบง่าย ไม่รกหน้าจอ และปลอดภัยต่อการใช้งานประจำวัน</p>
+      <div class="grid-3">
+        <div class="card">
+          <div class="card-icon">⚡</div>
+          <h3>เบาเครื่องด้วย Rust</h3>
+          <p>ไฟล์เดียวขนาด ~2.6 MB กิน RAM ต่ำมาก ทำงานแยกเธรดจากคีย์บอร์ด ทำให้พิมพ์เร็วแค่ไหนก็ไม่สะดุด</p>
+        </div>
+        <div class="card">
+          <div class="card-icon green">✨</div>
+          <h3>Mini OSD ไม่แย่งโฟกัส</h3>
+          <p>แสดงป้ายแจ้งเตือนจิ๋วแบบโปร่งใสใกล้จุดพิมพ์ พร้อมคลังคำศัพท์ยุคใหม่กว่า 93,000 คำที่ฝังมาในตัว</p>
+        </div>
+        <div class="card">
+          <div class="card-icon amber">🛡️</div>
+          <h3>ปลอดภัย & อัปเดตอัตโนมัติ</h3>
+          <p>หยุดทำงานอัตโนมัติใน Terminal, แอปรหัสผ่าน และเกมเต็มจอ พร้อมแจ้งเตือนเมื่อมีเวอร์ชันใหม่ให้คลิกอัปเดตได้ทันที</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- Install & Hotkeys -->
+    <section id="guide">
+      <div class="grid-2">
+        <div class="card">
+          <h2 class="section-title" style="font-size: 1.28rem;">วิธีติดตั้งใช้งาน</h2>
+          <p class="section-sub" style="margin-bottom: 18px;">ติดตั้งเสร็จภายในไม่กี่วินาที</p>
+          <div class="steps-list">
+            <div class="step-item">
+              <div class="step-num">1</div>
+              <div>ดาวน์โหลดไฟล์ <strong>Pimpid-Setup.exe</strong> แล้วดับเบิลคลิกเพื่อเปิด</div>
+            </div>
+            <div class="step-item">
+              <div class="step-num">2</div>
+              <div>กดปุ่ม <strong>ติดตั้งทันที (Install)</strong> ไม่ต้องใช้สิทธิ์ Admin และไม่สร้างไอคอนรกหน้า Desktop</div>
+            </div>
+            <div class="step-item">
+              <div class="step-num">3</div>
+              <div>โปรแกรมจะทำงานบน System Tray มุมขวาล่าง และคอยแจ้งเตือนอัปเดตใหม่ให้อัตโนมัติ</div>
+            </div>
+          </div>
+          <div class="smartscreen-note">
+            <strong>หมายเหตุ Windows SmartScreen:</strong> หากเปิดครั้งแรกแล้ว Windows ขึ้นหน้าต่างสีฟ้าเตือน <em>"Windows protected your PC"</em> ให้กด <strong>More info</strong> → <strong>Run anyway</strong> ได้เลยครับ (โค้ดเปิดเผยทั้งหมดบน GitHub)
+          </div>
+        </div>
+
+        <div class="card">
+          <h2 class="section-title" style="font-size: 1.28rem;">ปุ่มลัดที่ใช้งานบ่อย</h2>
+          <p class="section-sub" style="margin-bottom: 18px;">ควบคุมการสลับภาษาได้ทันใจ</p>
+          <div class="hotkey-list">
+            <div class="hotkey-row">
+              <kbd>Shift + Backspace</kbd>
+              <span class="hotkey-desc">ย้อนกลับ (Undo) คำที่เพิ่งแก้อัตโนมัติ หรือสั่งสลับภาษาคำที่กำลังพิมพ์</span>
+            </div>
+            <div class="hotkey-row">
+              <kbd>Shift + Caps Lock</kbd>
+              <span class="hotkey-desc">สลับภาษาข้อความที่ลากคลุมดำไว้ทั้งหมด (ไทย ↔ อังกฤษ)</span>
+            </div>
+            <div class="hotkey-row">
+              <kbd>Ctrl + Caps Lock</kbd>
+              <span class="hotkey-desc">สลับโหมดการทำงานระหว่าง อัตโนมัติ (Auto) ↔ กดสลับเอง (Manual)</span>
+            </div>
+          </div>
+          <p style="margin-top: 16px; font-size: 0.86rem; color: var(--muted);">
+            ต้องการถอนการติดตั้ง? ไปที่ <strong>Windows Settings &gt; Apps &gt; Installed apps</strong> แล้วค้นหา <em>Pimpid (พิมพ์ผิด)</em>
+          </p>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="container">
+    <div>
+      <strong>Pimpid (พิมพ์ผิด)</strong> — ได้รับแรงบันดาลใจจาก <a href="https://rightlang.com/" target="_blank" rel="noopener">Rightlang</a>
+      • คลังคำไทยจาก <a href="https://github.com/PyThaiNLP/pythainlp" target="_blank" rel="noopener">PyThaiNLP</a>
+    </div>
+    <div>
+      <a href="https://github.com/chillx2/pimpid/blob/main/LICENSE" target="_blank" rel="noopener">MIT License</a> •
+      <a href="https://github.com/chillx2/pimpid/issues" target="_blank" rel="noopener">แจ้งปัญหา / ขอเพิ่มคำศัพท์</a>
+    </div>
+  </footer>
+
+  <script>
+    // 1. Fetch latest version badge dynamically from GitHub Releases API
+    fetch("https://api.github.com/repos/chillx2/pimpid/releases/latest")
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (data && data.tag_name) {
+          document.getElementById("version-pill").textContent =
+            `เวอร์ชันล่าสุด ${data.tag_name} • Windows 10 / 11`;
+        }
+      })
+      .catch(() => {});
+
+    // 2. Interactive typing correction demo
+    const scenarios = [
+      { typed: "l;ylfu", corrected: "สวัสดี", from: "EN", to: "TH" },
+      { typed: "rb,rNzbf", corrected: "พิมพ์ผิด", from: "EN", to: "TH" },
+      { typed: "แนพพำแะ", corrected: "correct", from: "TH", to: "EN" },
+    ];
+
+    const outputEl = document.getElementById("demo-output");
+    const langEl = document.getElementById("demo-lang");
+    const osdEl = document.getElementById("demo-osd");
+    const osdTextEl = document.getElementById("demo-osd-text");
+    const presetBtns = document.querySelectorAll(".preset-btn");
+
+    let activeTimer = null;
+    let currentIdx = 0;
+
+    function setLangBadge(lang) {
+      langEl.textContent = lang;
+      langEl.className = "lang-badge " + (lang === "TH" ? "lang-th" : "lang-en");
+    }
+
+    function playScenario(idx) {
+      clearTimeout(activeTimer);
+      currentIdx = idx;
+      presetBtns.forEach((b, i) => b.classList.toggle("active", i === idx));
+
+      const s = scenarios[idx];
+      outputEl.textContent = "";
+      osdEl.classList.remove("visible");
+      setLangBadge(s.from);
+
+      let charIdx = 0;
+      function typeNext() {
+        if (charIdx < s.typed.length) {
+          outputEl.textContent += s.typed[charIdx];
+          charIdx++;
+          activeTimer = setTimeout(typeNext, 130);
+        } else {
+          activeTimer = setTimeout(() => {
+            outputEl.textContent = s.corrected;
+            setLangBadge(s.to);
+            osdTextEl.textContent = `${s.typed}  →  ${s.corrected}`;
+            osdEl.classList.add("visible");
+
+            activeTimer = setTimeout(() => {
+              playScenario((idx + 1) % scenarios.length);
+            }, 2600);
+          }, 420);
+        }
+      }
+      activeTimer = setTimeout(typeNext, 260);
+    }
+
+    presetBtns.forEach((btn) => {
+      btn.addEventListener("click", () => {
+        playScenario(Number(btn.dataset.idx));
+      });
+    });
+
+    playScenario(0);
+  </script>
+</body>
+</html>
