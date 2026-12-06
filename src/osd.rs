@@ -1,4 +1,4 @@
-use std::ptr::{null, null_mut};
+﻿use std::ptr::{null, null_mut};
 use std::sync::{Mutex, OnceLock};
 
 use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -77,7 +77,7 @@ fn state_lock() -> &'static Mutex<OsdState> {
                 style: OsdBadgeStyle::Thai,
                 main_text: String::new(),
                 hint_text: String::new(),
-                position: OsdPosition::Caret,
+                position: OsdPosition::BottomLeft,
                 duration_ms: 1600,
                 max_opacity: 235,
             },
@@ -268,20 +268,12 @@ unsafe fn resolve_osd_coordinates(mode: OsdPosition, win_w: i32, win_h: i32) -> 
         0,
     );
 
-    if mode == OsdPosition::Caret {
-        if let Some((cx, cy)) = query_active_caret_screen_pos() {
-            let x = cx.clamp(work_area.left + 12, (work_area.right - win_w - 12).max(12));
-            let mut y = cy - win_h - 10;
-            if y < work_area.top + 8 {
-                y = cy + 26;
-            }
-            y = y.clamp(work_area.top + 8, (work_area.bottom - win_h - 8).max(8));
-            return (x, y);
-        }
-    }
-
-    // Bottom-right corner cleanly above Taskbar
-    let x = (work_area.right - win_w - 20).max(work_area.left + 12);
+    // Bottom-left (default) or bottom-right corner, cleanly above Taskbar
+    let x = if mode == OsdPosition::BottomRight {
+        (work_area.right - win_w - 20).max(work_area.left + 12)
+    } else {
+        work_area.left + 20
+    };
     let y = (work_area.bottom - win_h - 18).max(work_area.top + 12);
     (x, y)
 }
