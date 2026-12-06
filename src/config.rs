@@ -23,7 +23,6 @@ pub enum SequenceRule {
 #[serde(rename_all = "kebab-case")]
 pub enum OsdPosition {
     #[serde(alias = "caret", alias = "bottom-left")]
-    BottomLeft,
     BottomRight,
 }
 
@@ -117,7 +116,7 @@ impl Default for AppConfig {
                 show_on_auto: true,
                 show_on_manual: true,
                 show_on_mode_toggle: true,
-                position: OsdPosition::BottomLeft,
+                position: OsdPosition::BottomRight,
                 duration_ms: 1600,
                 opacity: 235,
             },

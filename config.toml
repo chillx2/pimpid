@@ -24,8 +24,8 @@ enabled = true
 show_on_auto = true
 show_on_manual = true
 show_on_mode_toggle = true
-# ตำแหน่งแสดงผล: "bottom-left" (มุมซ้ายล่าง) | "bottom-right" (มุมขวาล่างเหนือ Taskbar)
-position = "bottom-left"
+# ตำแหน่งแสดงผล: "bottom-right" (มุมขวาล่างเหนือ Taskbar) | "bottom-right" (มุมขวาล่างเหนือ Taskbar)
+position = "bottom-right"
 duration_ms = 1600
 opacity = 235
 

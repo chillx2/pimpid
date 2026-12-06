@@ -77,7 +77,7 @@ fn state_lock() -> &'static Mutex<OsdState> {
                 style: OsdBadgeStyle::Thai,
                 main_text: String::new(),
                 hint_text: String::new(),
-                position: OsdPosition::BottomLeft,
+                position: OsdPosition::BottomRight,
                 duration_ms: 1600,
                 max_opacity: 235,
             },
@@ -269,11 +269,8 @@ unsafe fn resolve_osd_coordinates(mode: OsdPosition, win_w: i32, win_h: i32) -> 
     );
 
     // Bottom-left (default) or bottom-right corner, cleanly above Taskbar
-    let x = if mode == OsdPosition::BottomRight {
-        (work_area.right - win_w - 20).max(work_area.left + 12)
-    } else {
-        work_area.left + 20
-    };
+    let _ = mode;
+    let x = (work_area.right - win_w - 20).max(work_area.left + 12);
     let y = (work_area.bottom - win_h - 18).max(work_area.top + 12);
     (x, y)
 }

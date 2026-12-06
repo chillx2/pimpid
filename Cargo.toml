@@ -1,6 +1,6 @@
 [package]
 name = "pimpid"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 default-run = "pimpid"
 description = "Pimpid (พิมพ์ผิด) — Automatic Thai/English wrong-keyboard-layout corrector for Windows 10/11"
