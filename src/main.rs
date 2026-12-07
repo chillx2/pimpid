@@ -286,6 +286,119 @@ mod tests {
         let engine = make_test_engine();
         assert_eq!(engine.mapper.toggle_selection_text("l;ylfu"), "สวัสดี");
         assert_eq!(engine.mapper.toggle_selection_text("แนพพำแะ"), "correct");
+        assert_eq!(
+            engine.mapper.toggle_selection_text("๋ธธ็/จตุ/ุ-/ุุตุ"),
+            "JTTH209626326696"
+        );
+        assert_eq!(
+            engine.mapper.toggle_selection_text("คุภตุต--คถคุ"),
+            "864969338586"
+        );
+        assert_eq!(engine.mapper.toggle_selection_text("/-/-"), "2323");
+    }
+
+    /// Simulates the exact Low-Level Hook + Worker scanner burst pipeline (keys 1..2 leaked in Thai,
+    /// keys 3..N swallowed, then flushed atomically on Enter or burst timeout).
+    fn simulate_scanner_burst_on_thai(
+        engine: &mut TypingEngine,
+        scanned_ascii: &str,
+    ) -> (String, Lang) {
+        engine.reset_buffer(Lang::Thai);
+        let mut screen: Vec<char> = Vec::new();
+        let chars: Vec<char> = scanned_ascii.chars().collect();
+        let mut items: Vec<(char, char, bool, bool)> = Vec::new();
+        let mut leaked_backspaces = 0usize;
+
+        for (idx, &en_c) in chars.iter().enumerate() {
+            let th_c = engine.mapper.en_char_to_th(en_c).unwrap_or(en_c);
+            let is_digit = en_c.is_ascii_digit();
+            let swallowed = idx >= 2; // Hook swallows starting at 3rd rapid key (<=50ms intervals)
+
+            if !swallowed {
+                screen.push(th_c);
+                let _ = engine.on_printable_key(Lang::Thai, en_c, th_c, is_digit);
+                leaked_backspaces = engine.thai_screen_count().max(0) as usize;
+            }
+            items.push((en_c, th_c, is_digit, swallowed));
+        }
+
+        let en_text: String = items.iter().map(|i| i.0).collect();
+        let th_text: String = items.iter().map(|i| i.1).collect();
+        let digit_count = items.iter().filter(|i| i.2).count();
+
+        if engine.should_convert_scanner_burst(&en_text, &th_text, digit_count) {
+            for _ in 0..leaked_backspaces {
+                screen.pop();
+            }
+            screen.extend(en_text.chars());
+            let act = engine.commit_scanner_conversion(leaked_backspaces, th_text, en_text, true);
+            (screen.into_iter().collect(), act.target_lang)
+        } else {
+            for &(en_c, th_c, is_digit, swallowed) in &items {
+                if swallowed {
+                    screen.push(th_c);
+                    let _ = engine.on_printable_key(Lang::Thai, en_c, th_c, is_digit);
+                }
+            }
+            (screen.into_iter().collect(), Lang::Thai)
+        }
+    }
+
+    #[test]
+    fn test_barcode_scanner_jtth_and_numeric_waybills() {
+        let mut engine = make_test_engine();
+
+        // 1. Real user bug #1: scanning `JTTH209626326696` while stuck on Thai (`๋ธธ็/จตุ/ุ-/ุุตุ`)
+        assert_eq!(
+            engine.mapper.en_str_to_th("JTTH209626326696"),
+            "๋ธธ็/จตุ/ุ-/ุุตุ"
+        );
+        let (out1, lang1) = simulate_scanner_burst_on_thai(&mut engine, "JTTH209626326696");
+        assert_eq!(out1, "JTTH209626326696");
+        assert_eq!(lang1, Lang::English);
+
+        // 2. Real user bug #2: scanning `864969338586` while stuck on Thai (previously mangled into `คุภตุต--ค864`)
+        assert_eq!(
+            engine.mapper.en_str_to_th("864969338586"),
+            "คุภตุต--คถคุ"
+        );
+        let (out2, lang2) = simulate_scanner_burst_on_thai(&mut engine, "864969338586");
+        assert_eq!(out2, "864969338586");
+        assert_eq!(lang2, Lang::English);
+
+        // 3. Other common parcel barcodes (12-digit J&T, Shopee SPXTH, TH, branch/staff ID)
+        for code in [
+            "829491799065",
+            "096951234567",
+            "SPXTH049281723",
+            "TH0192837465A",
+            "512055T000007",
+            "8850123456789",
+        ] {
+            let (out, lang) = simulate_scanner_burst_on_thai(&mut engine, code);
+            assert_eq!(out, code, "Scanner burst failed for {code}");
+            assert_eq!(lang, Lang::English);
+        }
+
+        // 4. Manual / slow typing of `JTTH...`, `jtth...`, `864969338586`, and `0969512345` while stuck on Thai
+        let (m1, ml1, _) = simulate_editor_session(&mut engine, Lang::Thai, "JTTH209626326696");
+        assert_eq!(m1, "JTTH209626326696");
+        assert_eq!(ml1, Lang::English);
+
+        let (m2, ml2, _) = simulate_editor_session(&mut engine, Lang::Thai, "864969338586");
+        assert_eq!(m2, "864969338586");
+        assert_eq!(ml2, Lang::English);
+
+        // Starts with `09695` (`จตุตถ` = 5-char Thai word) then continues with digits -> still converts cleanly at 6th digit!
+        let (m3, ml3, _) = simulate_editor_session(&mut engine, Lang::Thai, "0969512345");
+        assert_eq!(m3, "0969512345");
+        assert_eq!(ml3, Lang::English);
+
+        // 5. Real Thai words must never be falsely flagged by scanner burst validator
+        let keys_thai = engine.mapper.th_str_to_en("สวัสดีครับ");
+        let (t_out, t_lang) = simulate_scanner_burst_on_thai(&mut engine, &keys_thai);
+        assert_eq!(t_out, "สวัสดีครับ");
+        assert_eq!(t_lang, Lang::Thai);
     }
 
     #[test]

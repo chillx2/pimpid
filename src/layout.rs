@@ -165,7 +165,13 @@ impl LayoutMapper {
         // Determine dominant language as initial fallback for leading punctuation (e.g. `"`, `(`, `.`, `/`)
         let thai_count = input.chars().filter(|&c| is_thai_unicode(c)).count();
         let eng_count = input.chars().filter(|&c| is_ascii_letter(c)).count();
-        let mut last_lang = if thai_count >= eng_count && thai_count > 0 {
+        let non_ws_only_thai_num_punct = thai_count == 0
+            && eng_count == 0
+            && input.chars().any(|c| c == '/' || c == '-')
+            && input
+                .chars()
+                .all(|c| c.is_whitespace() || c == '/' || c == '-');
+        let mut last_lang = if (thai_count >= eng_count && thai_count > 0) || non_ws_only_thai_num_punct {
             LangHint::Thai
         } else {
             LangHint::English

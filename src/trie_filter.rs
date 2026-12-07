@@ -463,6 +463,63 @@ impl WordFilter {
         }
     }
 
+    /// Pure read-only check whether `text` is a valid word, compound Thai word, or prefix in `full_nodes`.
+    pub fn matches_compound_or_prefix(&self, text: &str) -> bool {
+        let chars: Vec<char> = text
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .map(|c| c.to_lowercase().next().unwrap_or(c))
+            .collect();
+        if chars.is_empty() {
+            return false;
+        }
+        let mut memo = vec![(MemoState::Unknown, false); chars.len() + 1];
+        self.compose_slice_from(&chars, 0, &mut memo).0
+    }
+
+    fn compose_slice_from(
+        &self,
+        chars: &[char],
+        start: usize,
+        memo: &mut [(MemoState, bool)],
+    ) -> (bool, bool) {
+        if memo[start].0 != MemoState::Unknown {
+            return (memo[start].0 == MemoState::True, memo[start].1);
+        }
+        let n = chars.len();
+        if start == n {
+            memo[start] = (MemoState::True, true);
+            return (true, true);
+        }
+        let mut prefix_ok = false;
+        let mut exact_ok = false;
+        let mut cur = 0u32;
+        let mut idx = start;
+        while !exact_ok && idx < n {
+            if let Some(next) = self.full_nodes[cur as usize].find_child(chars[idx]) {
+                cur = next;
+                if self.full_nodes[cur as usize].is_word {
+                    let (sub_prefix, sub_exact) = self.compose_slice_from(chars, idx + 1, memo);
+                    prefix_ok |= sub_prefix;
+                    exact_ok |= sub_exact;
+                }
+                idx += 1;
+            } else {
+                break;
+            }
+        }
+        prefix_ok |= idx == n;
+        memo[start] = (
+            if prefix_ok {
+                MemoState::True
+            } else {
+                MemoState::False
+            },
+            exact_ok,
+        );
+        (prefix_ok, exact_ok)
+    }
+
     /// Memoized DP compound word composition (`TryCompose`):
     /// Returns `(is_valid_compound_prefix, is_exact_compound_words)`.
     fn try_compose(&self) -> (bool, bool) {

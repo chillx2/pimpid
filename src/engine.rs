@@ -135,19 +135,24 @@ impl TypingEngine {
             }
         }
 
-        // Load instant correction lists (`instant_en.txt`, `instant_th.txt`)
-        let inst_en_path = dict_dir.join("instant_en.txt");
-        let inst_en_raw = if let Ok(c) = fs::read_to_string(&inst_en_path) {
-            c
-        } else {
-            let _ = fs::write(&inst_en_path, EMBEDDED_INSTANT_EN);
-            EMBEDDED_INSTANT_EN.to_string()
-        };
-        for line in inst_en_raw.lines() {
+        // Load instant correction lists (`instant_en.txt`, `instant_th.txt`).
+        // Always include embedded built-in prefixes (e.g. `jtth`, `spxth`) so upgraded installs get new rules automatically.
+        for line in EMBEDDED_INSTANT_EN.lines() {
             let w = line.trim();
             if !w.is_empty() && !w.starts_with('#') {
                 instant_en.insert(w.to_string());
             }
+        }
+        let inst_en_path = dict_dir.join("instant_en.txt");
+        if let Ok(c) = fs::read_to_string(&inst_en_path) {
+            for line in c.lines() {
+                let w = line.trim();
+                if !w.is_empty() && !w.starts_with('#') {
+                    instant_en.insert(w.to_string());
+                }
+            }
+        } else {
+            let _ = fs::write(&inst_en_path, EMBEDDED_INSTANT_EN);
         }
 
         let inst_th_path = dict_dir.join("instant_th.txt");
@@ -545,9 +550,18 @@ impl TypingEngine {
         }
 
         // Rule A: Instant Correction Lists (`instant_en.txt` / `instant_th.txt`)
-        if active_lang == Lang::Thai && self.instant_en.contains(&self.eng_filter.buffer_str()) {
-            self.manual_only = true;
-            return Some(self.build_switch_action(Lang::English, false));
+        if active_lang == Lang::Thai {
+            let en_buf = self.eng_filter.buffer_str();
+            let instant_hit = if en_buf.chars().count() >= 4 {
+                self.instant_en.contains(&en_buf)
+                    || self.instant_en.contains(&en_buf.to_ascii_lowercase())
+            } else {
+                self.instant_en.contains(&en_buf)
+            };
+            if instant_hit {
+                self.manual_only = true;
+                return Some(self.build_switch_action(Lang::English, false));
+            }
         }
         if active_lang == Lang::English && self.instant_th.contains(&self.thai_filter.buffer_str()) {
             self.manual_only = true;
@@ -555,6 +569,29 @@ impl TypingEngine {
         }
 
         let len = self.keys.len();
+
+        // Rule A2: Pure numeric sequences & parcel tracking / waybill codes (e.g. `864969338586`, `JTTH209626326696`, `JT123456`)
+        // Not capped at `max_chars = 8` so long barcodes/numbers up to 32 chars still convert cleanly.
+        if active_lang == Lang::Thai && (3..=32).contains(&len) {
+            let digit_keys = self.keys.iter().filter(|k| k.is_top_row_digit).count();
+            let all_num_or_sep = self.keys[0].is_top_row_digit
+                && digit_keys >= 3
+                && self
+                    .keys
+                    .iter()
+                    .all(|k| k.is_top_row_digit || k.en_char == '-');
+            // Longest Thai word composed solely of top-row keys is 5 chars (`จตุตถ`), so >= 6 digits is unambiguously numeric.
+            if all_num_or_sep && (len >= 6 || !self.thai_filter.is_close_prefix_match) {
+                self.manual_only = true;
+                return Some(self.build_switch_action(Lang::English, false));
+            }
+
+            if Self::is_parcel_tracking_sequence(&self.keys) && !self.thai_filter.is_close_prefix_match {
+                self.manual_only = true;
+                return Some(self.build_switch_action(Lang::English, false));
+            }
+        }
+
         if len < self.config.threshold.min_chars || len > self.config.threshold.max_chars {
             self.detected_lang = active_lang;
             return None;
@@ -595,6 +632,158 @@ impl TypingEngine {
         }
 
         None
+    }
+
+    fn is_parcel_tracking_sequence(keys: &[RecordedKey]) -> bool {
+        let len = keys.len();
+        if !(4..=32).contains(&len) {
+            return false;
+        }
+        if !keys
+            .iter()
+            .all(|k| k.en_char.is_ascii_alphanumeric() || k.en_char == '-')
+        {
+            return false;
+        }
+        let digit_count = keys.iter().filter(|k| k.is_top_row_digit).count();
+        let alpha_count = keys.iter().filter(|k| k.en_char.is_ascii_alphabetic()).count();
+        if digit_count < 2 || alpha_count < 1 {
+            return false;
+        }
+
+        // Pattern 1: 2..=6 ASCII letters (e.g. JT, TH, JTTH, SPX, FRN, KER, LEX) followed by >= 2 digits
+        let leading_alpha = keys
+            .iter()
+            .take_while(|k| k.en_char.is_ascii_alphabetic())
+            .count();
+        if (2..=6).contains(&leading_alpha) {
+            let trailing_digits = keys[leading_alpha..]
+                .iter()
+                .take_while(|k| k.is_top_row_digit)
+                .count();
+            if trailing_digits >= 2 {
+                return true;
+            }
+        }
+
+        // Pattern 2: >= 2 leading digits followed by uppercase ASCII letter(s) and digit(s) (e.g. `512055T000007`)
+        let leading_digits = keys.iter().take_while(|k| k.is_top_row_digit).count();
+        if leading_digits >= 2
+            && keys[leading_digits..]
+                .iter()
+                .any(|k| k.en_char.is_ascii_uppercase())
+            && digit_count >= 3
+        {
+            return true;
+        }
+
+        false
+    }
+
+    #[inline]
+    pub fn thai_screen_count(&self) -> i32 {
+        self.thai_screen_count
+    }
+
+    #[inline]
+    pub fn key_count(&self) -> usize {
+        self.keys.len()
+    }
+
+    #[inline]
+    pub fn mark_manual_only(&mut self) {
+        self.manual_only = true;
+    }
+
+    #[inline]
+    pub fn active_sequence_rule(&self) -> SequenceRule {
+        self.active_rule
+    }
+
+    #[inline]
+    pub fn last_thai_char(&self) -> char {
+        self.last_thai_char
+    }
+
+    /// Determines whether a high-speed HID barcode scanner burst captured while on Thai layout
+    /// should be converted into its English / numeric representation.
+    pub fn should_convert_scanner_burst(
+        &self,
+        en_text: &str,
+        th_text: &str,
+        digit_count: usize,
+    ) -> bool {
+        let char_count = en_text.chars().count();
+        if char_count < 3 {
+            return false;
+        }
+        if self.ignored_words.contains(th_text.trim()) {
+            return false;
+        }
+
+        // 1. Pure numeric / hyphenated / slash-separated number barcode (e.g. `864969338586`)
+        if digit_count >= 3
+            && en_text
+                .chars()
+                .all(|c| c.is_ascii_digit() || matches!(c, '-' | '/' | '.'))
+        {
+            return true;
+        }
+
+        // 2. Alphanumeric tracking / waybill / SKU barcode containing >= 1 letter and >= 1 digit
+        //    (e.g. `JTTH209626326696`, `SPXTH049281723`, `TH0192837465A`, `512055T000007`, `FRN12055`)
+        let has_alpha = en_text.chars().any(|c| c.is_ascii_alphabetic());
+        if has_alpha
+            && digit_count >= 1
+            && en_text
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '/' | '.' | ':'))
+        {
+            return true;
+        }
+
+        // 3. Rapid ASCII code burst (>= 4 chars) whose Thai mapping is not a valid Thai word/prefix
+        if char_count >= 4
+            && en_text.chars().all(|c| c.is_ascii_graphic())
+            && !self.thai_filter.matches_compound_or_prefix(th_text)
+        {
+            return true;
+        }
+
+        false
+    }
+
+    /// Commits a completed scanner-burst conversion into engine state, updating undo tracking and resetting buffer to English.
+    pub fn commit_scanner_conversion(
+        &mut self,
+        leaked_backspaces: usize,
+        original_th: String,
+        replacement_en: String,
+        has_trailing_submit: bool,
+    ) -> CorrectionAction {
+        let applied_screen_chars = replacement_en.chars().count();
+        self.reset_buffer(Lang::English);
+        self.last_thai_char = '\0';
+
+        if !has_trailing_submit {
+            self.last_auto_undo = Some(LastAutoUndo {
+                original_lang: Lang::Thai,
+                original_text: original_th.clone(),
+                applied_text: replacement_en.clone(),
+                applied_screen_chars,
+            });
+        } else {
+            self.last_auto_undo = None;
+        }
+
+        CorrectionAction {
+            target_lang: Lang::English,
+            backspaces: leaked_backspaces,
+            replacement_text: replacement_en,
+            original_text: original_th,
+            is_manual: false,
+            is_undo: false,
+        }
     }
 
     fn is_ignored_current_buffer(&self) -> bool {

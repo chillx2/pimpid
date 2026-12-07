@@ -2,8 +2,8 @@
 use std::mem::{size_of, zeroed};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -62,6 +62,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use crate::config::{AppConfig, OperatingMode};
 use crate::engine::{CorrectionAction, Lang, TypingEngine};
 use crate::osd::{create_osd_window, rgb, show_osd, to_wide, OsdBadgeStyle, OsdPayload};
+use crate::thai_cell::{merge_thai_cell, ThaiCell};
 use crate::updater::{self, UpdateReleaseInfo, APP_VERSION};
 
 const TRAY_CLASS_NAME: &str = "PimpidTrayHostClass";
@@ -101,6 +102,7 @@ const VK_OEM_3_GRAVE: u32 = 0xC0;
 // Atomic lock-free state shared with Low-Level Hooks (`WH_KEYBOARD_LL` / `WH_MOUSE_LL`)
 static LSHIFT_DOWN: AtomicBool = AtomicBool::new(false);
 static RSHIFT_DOWN: AtomicBool = AtomicBool::new(false);
+static GSHIFT_DOWN: AtomicBool = AtomicBool::new(false);
 static LCTRL_DOWN: AtomicBool = AtomicBool::new(false);
 static RCTRL_DOWN: AtomicBool = AtomicBool::new(false);
 static LALT_DOWN: AtomicBool = AtomicBool::new(false);
@@ -112,6 +114,16 @@ static RWIN_DOWN: AtomicBool = AtomicBool::new(false);
 static HOOK_MODE: AtomicU8 = AtomicU8::new(2);
 static CAN_SHIFT_BACKSPACE: AtomicBool = AtomicBool::new(false);
 static OSD_ENABLED_FLAG: AtomicBool = AtomicBool::new(true);
+static HOOK_FG_EXCLUDED: AtomicBool = AtomicBool::new(false);
+
+// Lock-free HID Barcode Scanner Burst detector state
+const ATOMIC_FALSE: AtomicBool = AtomicBool::new(false);
+static PHYS_VK_DOWN: [AtomicBool; 256] = [ATOMIC_FALSE; 256];
+static SWALLOWED_VK_DOWN: [AtomicBool; 256] = [ATOMIC_FALSE; 256];
+static BURST_STREAK: AtomicU32 = AtomicU32::new(0);
+static BURST_LAST_MS: AtomicU32 = AtomicU32::new(0);
+static BURST_SWALLOWING: AtomicBool = AtomicBool::new(false);
+static HOOK_EPOCH: OnceLock<Instant> = OnceLock::new();
 
 #[derive(Debug, Clone)]
 enum WorkerEvent {
@@ -123,6 +135,8 @@ enum WorkerEvent {
         alt: bool,
         win: bool,
         caps_lock: bool,
+        swallowed: bool,
+        dt_ms: u32,
     },
     MouseClick,
     ToggleMode,
@@ -355,6 +369,33 @@ fn queue_osd_from_any_thread(host_hwnd: HWND, payload: OsdPayload) {
     }
 }
 
+#[inline]
+fn is_barcode_printable_vk(vk: u32) -> bool {
+    (0x30..=0x39).contains(&vk)
+        || (0x41..=0x5A).contains(&vk)
+        || matches!(vk, 0xBD | 0xBE | 0xBF | 0xBB | 0xBA)
+}
+
+#[inline]
+unsafe fn is_foreground_thai_fast() -> bool {
+    let fg = GetForegroundWindow();
+    if fg.is_null() {
+        return false;
+    }
+    let fg_tid = GetWindowThreadProcessId(fg, null_mut());
+    let mut gui: GUITHREADINFO = zeroed();
+    gui.cbSize = size_of::<GUITHREADINFO>() as u32;
+    let mut target_tid = fg_tid;
+    if GetGUIThreadInfo(fg_tid, &mut gui) != 0 && !gui.hwndFocus.is_null() {
+        let ft = GetWindowThreadProcessId(gui.hwndFocus, null_mut());
+        if ft != 0 {
+            target_tid = ft;
+        }
+    }
+    let hkl = GetKeyboardLayout(target_tid);
+    ((hkl as usize) & 0xFFFF) == 0x041E
+}
+
 /// Ultra-fast, zero-blocking Low-Level Keyboard Hook (`WH_KEYBOARD_LL`).
 /// Never calls cross-thread Win32 functions so Windows will never drop the hook on `LowLevelHooksTimeout`.
 unsafe extern "system" fn low_level_keyboard_proc(
@@ -379,10 +420,20 @@ unsafe extern "system" fn low_level_keyboard_proc(
         match vk as u16 {
             VK_LSHIFT => {
                 LSHIFT_DOWN.store(is_down, Ordering::Relaxed);
+                if !is_down && !RSHIFT_DOWN.load(Ordering::Relaxed) {
+                    GSHIFT_DOWN.store(false, Ordering::Relaxed);
+                }
                 return CallNextHookEx(null_mut(), code, wparam, lparam);
             }
             VK_RSHIFT => {
                 RSHIFT_DOWN.store(is_down, Ordering::Relaxed);
+                if !is_down && !LSHIFT_DOWN.load(Ordering::Relaxed) {
+                    GSHIFT_DOWN.store(false, Ordering::Relaxed);
+                }
+                return CallNextHookEx(null_mut(), code, wparam, lparam);
+            }
+            VK_SHIFT => {
+                GSHIFT_DOWN.store(is_down, Ordering::Relaxed);
                 return CallNextHookEx(null_mut(), code, wparam, lparam);
             }
             VK_LCONTROL => {
@@ -412,7 +463,9 @@ unsafe extern "system" fn low_level_keyboard_proc(
             _ => {}
         }
 
-        let shift = LSHIFT_DOWN.load(Ordering::Relaxed) || RSHIFT_DOWN.load(Ordering::Relaxed);
+        let shift = LSHIFT_DOWN.load(Ordering::Relaxed)
+            || RSHIFT_DOWN.load(Ordering::Relaxed)
+            || GSHIFT_DOWN.load(Ordering::Relaxed);
         let ctrl = LCTRL_DOWN.load(Ordering::Relaxed) || RCTRL_DOWN.load(Ordering::Relaxed);
         let alt = LALT_DOWN.load(Ordering::Relaxed) || RALT_DOWN.load(Ordering::Relaxed);
         let win = LWIN_DOWN.load(Ordering::Relaxed) || RWIN_DOWN.load(Ordering::Relaxed);
@@ -424,6 +477,15 @@ unsafe extern "system" fn low_level_keyboard_proc(
                 send_worker(WorkerEvent::ToggleMode);
             }
             return 1; // Swallow Caps Lock so LED does not flip
+        }
+
+        // Handle key-up: clear physical down flag and swallow matching key-ups of swallowed scanner keys
+        // (Critical for Vue / Element UI apps like J&T JMS that listen to `@keyup.enter.native`!)
+        if is_up && (vk as usize) < 256 {
+            PHYS_VK_DOWN[vk as usize].store(false, Ordering::Relaxed);
+            if SWALLOWED_VK_DOWN[vk as usize].swap(false, Ordering::Relaxed) {
+                return 1;
+            }
         }
 
         if mode != 0 {
@@ -449,7 +511,101 @@ unsafe extern "system" fn low_level_keyboard_proc(
             }
 
             if is_down && msg == WM_KEYDOWN {
+                let was_already_down = if (vk as usize) < 256 {
+                    PHYS_VK_DOWN[vk as usize].swap(true, Ordering::Relaxed)
+                } else {
+                    false
+                };
+
+                let now_ms = if kb.time != 0 {
+                    kb.time
+                } else {
+                    HOOK_EPOCH
+                        .get_or_init(Instant::now)
+                        .elapsed()
+                        .as_millis() as u32
+                };
+                let prev_ms = BURST_LAST_MS.load(Ordering::Relaxed);
+                let dt_ms = now_ms.wrapping_sub(prev_ms);
+
+                let mut swallow_this_key = false;
+                if mode == 2
+                    && !ctrl
+                    && !alt
+                    && !win
+                    && !HOOK_FG_EXCLUDED.load(Ordering::Relaxed)
+                {
+                    let currently_swallowing = BURST_SWALLOWING.load(Ordering::Acquire);
+                    if is_barcode_printable_vk(vk) {
+                        BURST_LAST_MS.store(now_ms, Ordering::Relaxed);
+                        if was_already_down {
+                            // Human holding down a single key (OS auto-repeat without WM_KEYUP): not a scanner
+                            if !currently_swallowing {
+                                BURST_STREAK.store(0, Ordering::Relaxed);
+                            }
+                        } else if currently_swallowing {
+                            if dt_ms <= 250 {
+                                BURST_STREAK.fetch_add(1, Ordering::Relaxed);
+                                swallow_this_key = true;
+                            } else {
+                                BURST_SWALLOWING.store(false, Ordering::Release);
+                                BURST_STREAK.store(1, Ordering::Relaxed);
+                            }
+                        } else if is_foreground_thai_fast() {
+                            let prev_streak = BURST_STREAK.load(Ordering::Relaxed);
+                            if prev_streak >= 1 && dt_ms <= 50 {
+                                let next_streak = prev_streak + 1;
+                                BURST_STREAK.store(next_streak, Ordering::Relaxed);
+                                if next_streak >= 3 {
+                                    // 3rd consecutive rapid HID key (<=50ms intervals) while stuck on Thai layout!
+                                    BURST_SWALLOWING.store(true, Ordering::Release);
+                                    swallow_this_key = true;
+                                }
+                            } else {
+                                BURST_STREAK.store(1, Ordering::Relaxed);
+                            }
+                        } else {
+                            BURST_STREAK.store(0, Ordering::Relaxed);
+                        }
+                    } else if (vk == VK_RETURN as u32
+                        || vk == VK_TAB as u32
+                        || vk == VK_SPACE as u32)
+                        && currently_swallowing
+                    {
+                        BURST_SWALLOWING.store(false, Ordering::Release);
+                        BURST_STREAK.store(0, Ordering::Relaxed);
+                        if dt_ms <= 250 {
+                            // Hold trailing Enter/Tab/Space until Worker injects the converted barcode!
+                            swallow_this_key = true;
+                        }
+                    } else {
+                        BURST_SWALLOWING.store(false, Ordering::Release);
+                        BURST_STREAK.store(0, Ordering::Relaxed);
+                    }
+                } else {
+                    BURST_SWALLOWING.store(false, Ordering::Release);
+                    BURST_STREAK.store(0, Ordering::Relaxed);
+                }
+
                 let caps_lock = (GetKeyState(VK_CAPITAL as i32) & 1) != 0;
+                if swallow_this_key {
+                    if (vk as usize) < 256 {
+                        SWALLOWED_VK_DOWN[vk as usize].store(true, Ordering::Relaxed);
+                    }
+                    send_worker(WorkerEvent::KeyDown {
+                        vk,
+                        scan: kb.scanCode,
+                        shift,
+                        ctrl,
+                        alt,
+                        win,
+                        caps_lock,
+                        swallowed: true,
+                        dt_ms,
+                    });
+                    return 1;
+                }
+
                 send_worker(WorkerEvent::KeyDown {
                     vk,
                     scan: kb.scanCode,
@@ -458,6 +614,8 @@ unsafe extern "system" fn low_level_keyboard_proc(
                     alt,
                     win,
                     caps_lock,
+                    swallowed: false,
+                    dt_ms,
                 });
             }
         }
@@ -473,10 +631,139 @@ unsafe extern "system" fn low_level_mouse_proc(
     if code >= 0 {
         let msg = wparam as u32;
         if msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN {
+            BURST_SWALLOWING.store(false, Ordering::Release);
+            BURST_STREAK.store(0, Ordering::Relaxed);
             send_worker(WorkerEvent::MouseClick);
         }
     }
     CallNextHookEx(null_mut(), code, wparam, lparam)
+}
+
+#[derive(Debug, Clone)]
+struct ScanBurstItem {
+    en_char: char,
+    en_typed: char,
+    th_char: char,
+    is_top_row_digit: bool,
+    swallowed: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn flush_scanner_burst(
+    engine: &mut TypingEngine,
+    burst_active: &mut bool,
+    burst_items: &mut Vec<ScanBurstItem>,
+    burst_leaked_backspaces: usize,
+    fg_hwnd: HWND,
+    focus_hwnd: HWND,
+    trailing_submit: Option<(u16, bool)>,
+    hkl_en: HKL,
+    hkl_th: HKL,
+    host_hwnd: HWND,
+    last_prog_switch: &mut Option<(Instant, Lang)>,
+) {
+    BURST_SWALLOWING.store(false, Ordering::Release);
+    BURST_STREAK.store(0, Ordering::Relaxed);
+    *burst_active = false;
+
+    if burst_items.is_empty() {
+        return;
+    }
+
+    let items = std::mem::take(burst_items);
+    let en_text: String = items.iter().map(|i| i.en_char).collect();
+    let th_text: String = items.iter().map(|i| i.th_char).collect();
+    let digit_count = items.iter().filter(|i| i.is_top_row_digit).count();
+
+    if engine.should_convert_scanner_burst(&en_text, &th_text, digit_count) {
+        let mut inject_text = en_text.clone();
+        if let Some((submit_vk, true)) = trailing_submit {
+            if submit_vk == VK_RETURN {
+                inject_text.push('\n');
+            } else if submit_vk == VK_TAB {
+                inject_text.push('\t');
+            } else if submit_vk == VK_SPACE {
+                inject_text.push(' ');
+            }
+        }
+
+        let send_act = CorrectionAction {
+            target_lang: Lang::English,
+            backspaces: burst_leaked_backspaces,
+            replacement_text: inject_text,
+            original_text: th_text.clone(),
+            is_manual: false,
+            is_undo: false,
+        };
+        apply_correction_atomic(&send_act, fg_hwnd, focus_hwnd, hkl_en, hkl_th);
+        *last_prog_switch = Some((Instant::now(), Lang::English));
+
+        let notify_act = engine.commit_scanner_conversion(
+            burst_leaked_backspaces,
+            th_text,
+            en_text,
+            trailing_submit.is_some(),
+        );
+        CAN_SHIFT_BACKSPACE.store(engine.can_manual_or_undo(), Ordering::Relaxed);
+        maybe_notify_correction(engine, host_hwnd, &notify_act);
+    } else {
+        // Not a barcode (e.g. ultra-fast valid Thai word): replay swallowed Thai chars seamlessly
+        let mut replay_th = String::new();
+        for item in &items {
+            if item.swallowed {
+                replay_th.push(item.th_char);
+            }
+        }
+        if let Some((submit_vk, true)) = trailing_submit {
+            if submit_vk == VK_RETURN {
+                replay_th.push('\n');
+            } else if submit_vk == VK_TAB {
+                replay_th.push('\t');
+            } else if submit_vk == VK_SPACE {
+                replay_th.push(' ');
+            }
+        }
+
+        if !replay_th.is_empty() {
+            let replay_act = CorrectionAction {
+                target_lang: Lang::Thai,
+                backspaces: 0,
+                replacement_text: replay_th,
+                original_text: String::new(),
+                is_manual: true,
+                is_undo: false,
+            };
+            apply_correction_atomic(&replay_act, fg_hwnd, focus_hwnd, hkl_en, hkl_th);
+        }
+
+        for item in &items {
+            if item.swallowed {
+                if let Some(act) = engine.on_printable_key(
+                    Lang::Thai,
+                    item.en_typed,
+                    item.th_char,
+                    item.is_top_row_digit,
+                ) {
+                    apply_correction_atomic(&act, fg_hwnd, focus_hwnd, hkl_en, hkl_th);
+                    *last_prog_switch = Some((Instant::now(), act.target_lang));
+                    maybe_notify_correction(engine, host_hwnd, &act);
+                }
+            }
+        }
+        if let Some((submit_vk, _)) = trailing_submit {
+            let ws = match submit_vk {
+                VK_TAB => '\t',
+                VK_SPACE => ' ',
+                _ => '\n',
+            };
+            if let Some(act) = engine.on_printable_key(Lang::Thai, ws, ws, false) {
+                apply_correction_atomic(&act, fg_hwnd, focus_hwnd, hkl_en, hkl_th);
+                *last_prog_switch = Some((Instant::now(), act.target_lang));
+                maybe_notify_correction(engine, host_hwnd, &act);
+            }
+        }
+        CAN_SHIFT_BACKSPACE.store(engine.can_manual_or_undo(), Ordering::Relaxed);
+    }
 }
 
 unsafe fn run_worker_loop(
@@ -490,12 +777,125 @@ unsafe fn run_worker_loop(
     let mut last_fg_hwnd: HWND = null_mut();
     let mut active_excluded = false;
 
-    while let Ok(ev) = rx.recv() {
+    let mut unswallowed_prefix: Vec<ScanBurstItem> = Vec::with_capacity(8);
+    let mut burst_active = false;
+    let mut burst_items: Vec<ScanBurstItem> = Vec::with_capacity(32);
+    let mut burst_leaked_backspaces: usize = 0;
+    let mut burst_fg: HWND = null_mut();
+    let mut burst_focus: HWND = null_mut();
+    let mut last_prog_switch: Option<(Instant, Lang)> = None;
+    let mut en_fast_streak: u32 = 0;
+
+    loop {
+        let ev = if burst_active {
+            match rx.recv_timeout(Duration::from_millis(75)) {
+                Ok(ev) => ev,
+                Err(RecvTimeoutError::Timeout) => {
+                    flush_scanner_burst(
+                        &mut engine,
+                        &mut burst_active,
+                        &mut burst_items,
+                        burst_leaked_backspaces,
+                        burst_fg,
+                        burst_focus,
+                        None,
+                        hkl_en,
+                        hkl_th,
+                        host_hwnd,
+                        &mut last_prog_switch,
+                    );
+                    continue;
+                }
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        } else {
+            match rx.recv() {
+                Ok(ev) => ev,
+                Err(_) => break,
+            }
+        };
+
+        // Handle in-flight scanner burst continuation or termination first
+        if burst_active {
+            if let WorkerEvent::KeyDown {
+                vk,
+                scan,
+                shift,
+                ctrl: false,
+                alt: false,
+                win: false,
+                caps_lock,
+                swallowed,
+                ..
+            } = ev
+            {
+                if vk == VK_RETURN as u32 || vk == VK_TAB as u32 || vk == VK_SPACE as u32 {
+                    flush_scanner_burst(
+                        &mut engine,
+                        &mut burst_active,
+                        &mut burst_items,
+                        burst_leaked_backspaces,
+                        burst_fg,
+                        burst_focus,
+                        Some((vk as u16, swallowed)),
+                        hkl_en,
+                        hkl_th,
+                        host_hwnd,
+                        &mut last_prog_switch,
+                    );
+                    continue;
+                }
+                if swallowed {
+                    if let Some((en_no_caps, th_char)) =
+                        translate_key_pair(vk, scan, shift, false, hkl_en, hkl_th, &engine.mapper)
+                    {
+                        let en_typed = translate_key_pair(
+                            vk,
+                            scan,
+                            shift,
+                            caps_lock,
+                            hkl_en,
+                            hkl_th,
+                            &engine.mapper,
+                        )
+                        .map(|(e, _)| e)
+                        .unwrap_or(en_no_caps);
+                        let is_top_row_digit = (0x30..=0x39).contains(&vk) && !shift;
+                        burst_items.push(ScanBurstItem {
+                            en_char: en_no_caps,
+                            en_typed,
+                            th_char,
+                            is_top_row_digit,
+                            swallowed: true,
+                        });
+                    }
+                    continue;
+                }
+            }
+
+            // Any non-burst event flushes the pending burst before proceeding
+            flush_scanner_burst(
+                &mut engine,
+                &mut burst_active,
+                &mut burst_items,
+                burst_leaked_backspaces,
+                burst_fg,
+                burst_focus,
+                None,
+                hkl_en,
+                hkl_th,
+                host_hwnd,
+                &mut last_prog_switch,
+            );
+        }
+
         match ev {
             WorkerEvent::Shutdown => break,
             WorkerEvent::MouseClick => {
                 let (_, _, lang) = inspect_foreground_target();
                 engine.on_cursor_moved(lang);
+                unswallowed_prefix.clear();
+                en_fast_streak = 0;
                 CAN_SHIFT_BACKSPACE.store(false, Ordering::Relaxed);
             }
             WorkerEvent::ToggleMode => {
@@ -508,6 +908,8 @@ unsafe fn run_worker_loop(
                 HOOK_MODE.store(mode_to_u8(next), Ordering::SeqCst);
                 let (_, _, lang) = inspect_foreground_target();
                 engine.reset_buffer(lang);
+                unswallowed_prefix.clear();
+                en_fast_streak = 0;
                 CAN_SHIFT_BACKSPACE.store(false, Ordering::Relaxed);
                 PostMessageW(host_hwnd, WM_APP_SYNC_TRAY, 0, 0);
 
@@ -547,6 +949,8 @@ unsafe fn run_worker_loop(
                 HOOK_MODE.store(mode_to_u8(m), Ordering::SeqCst);
                 let (_, _, lang) = inspect_foreground_target();
                 engine.reset_buffer(lang);
+                unswallowed_prefix.clear();
+                en_fast_streak = 0;
                 CAN_SHIFT_BACKSPACE.store(false, Ordering::Relaxed);
                 PostMessageW(host_hwnd, WM_APP_SYNC_TRAY, 0, 0);
             }
@@ -562,6 +966,9 @@ unsafe fn run_worker_loop(
                 OSD_ENABLED_FLAG.store(new_cfg.osd.enabled, Ordering::SeqCst);
                 engine = TypingEngine::new(&base, new_cfg);
                 last_fg_hwnd = null_mut();
+                HOOK_FG_EXCLUDED.store(false, Ordering::Relaxed);
+                unswallowed_prefix.clear();
+                en_fast_streak = 0;
                 CAN_SHIFT_BACKSPACE.store(false, Ordering::Relaxed);
                 PostMessageW(host_hwnd, WM_APP_SYNC_TRAY, 0, 0);
                 if engine.config.osd.enabled {
@@ -583,6 +990,8 @@ unsafe fn run_worker_loop(
                 if let Some(act) = engine.on_manual_switch_or_undo() {
                     let (fg, focus, _) = inspect_foreground_target();
                     apply_correction_atomic(&act, fg, focus, hkl_en, hkl_th);
+                    last_prog_switch = Some((Instant::now(), act.target_lang));
+                    unswallowed_prefix.clear();
                     CAN_SHIFT_BACKSPACE.store(engine.can_manual_or_undo(), Ordering::Relaxed);
                     maybe_notify_correction(&engine, host_hwnd, &act);
                 }
@@ -615,8 +1024,10 @@ unsafe fn run_worker_loop(
                 alt,
                 win,
                 caps_lock,
+                swallowed,
+                dt_ms,
             } => {
-                let (fg, focus, active_lang) = inspect_foreground_target();
+                let (fg, focus, mut active_lang) = inspect_foreground_target();
                 if fg.is_null() {
                     continue;
                 }
@@ -626,7 +1037,11 @@ unsafe fn run_worker_loop(
                     let proc_name = query_window_process_stem(fg);
                     active_excluded = engine.config.is_process_excluded(&proc_name)
                         || (engine.config.guards.skip_fullscreen_apps && is_window_fullscreen(fg));
+                    HOOK_FG_EXCLUDED.store(active_excluded, Ordering::Relaxed);
                     engine.set_active_process(&proc_name, active_lang);
+                    unswallowed_prefix.clear();
+                    last_prog_switch = None;
+                    en_fast_streak = 0;
                     CAN_SHIFT_BACKSPACE.store(false, Ordering::Relaxed);
                 }
 
@@ -637,12 +1052,16 @@ unsafe fn run_worker_loop(
                 // Shortcuts with Ctrl / Alt / Win reset word buffer
                 if ctrl || alt || win {
                     engine.on_cursor_moved(active_lang);
+                    unswallowed_prefix.clear();
+                    en_fast_streak = 0;
                     CAN_SHIFT_BACKSPACE.store(false, Ordering::Relaxed);
                     continue;
                 }
 
                 // Ignore Grave Accent (`~` / VK_OEM_3) commonly bound to switch language in Thailand
                 if vk == VK_OEM_3_GRAVE {
+                    unswallowed_prefix.clear();
+                    last_prog_switch = None;
                     CAN_SHIFT_BACKSPACE.store(engine.can_manual_or_undo(), Ordering::Relaxed);
                     continue;
                 }
@@ -662,6 +1081,8 @@ unsafe fn run_worker_loop(
                         | VK_ESCAPE
                 ) {
                     engine.on_cursor_moved(active_lang);
+                    unswallowed_prefix.clear();
+                    en_fast_streak = 0;
                     CAN_SHIFT_BACKSPACE.store(false, Ordering::Relaxed);
                     continue;
                 }
@@ -669,6 +1090,7 @@ unsafe fn run_worker_loop(
                 // Regular Backspace
                 if vk == VK_BACK as u32 {
                     engine.on_backspace(active_lang);
+                    unswallowed_prefix.pop();
                     CAN_SHIFT_BACKSPACE.store(engine.can_manual_or_undo(), Ordering::Relaxed);
                     continue;
                 }
@@ -682,9 +1104,45 @@ unsafe fn run_worker_loop(
                     };
                     if let Some(act) = engine.on_printable_key(active_lang, ws, ws, false) {
                         apply_correction_atomic(&act, fg, focus, hkl_en, hkl_th);
+                        last_prog_switch = Some((Instant::now(), act.target_lang));
                         maybe_notify_correction(&engine, host_hwnd, &act);
                     }
+                    unswallowed_prefix.clear();
+                    en_fast_streak = 0;
                     CAN_SHIFT_BACKSPACE.store(engine.can_manual_or_undo(), Ordering::Relaxed);
+                    continue;
+                }
+
+                // Start of a swallowed HID barcode scanner burst (3rd rapid key on Thai layout)
+                if swallowed {
+                    if let Some((en_no_caps, th_char)) =
+                        translate_key_pair(vk, scan, shift, false, hkl_en, hkl_th, &engine.mapper)
+                    {
+                        let en_typed = translate_key_pair(
+                            vk,
+                            scan,
+                            shift,
+                            caps_lock,
+                            hkl_en,
+                            hkl_th,
+                            &engine.mapper,
+                        )
+                        .map(|(e, _)| e)
+                        .unwrap_or(en_no_caps);
+                        let is_top_row_digit = (0x30..=0x39).contains(&vk) && !shift;
+                        burst_active = true;
+                        burst_fg = fg;
+                        burst_focus = focus;
+                        burst_leaked_backspaces = engine.thai_screen_count().max(0) as usize;
+                        burst_items = std::mem::take(&mut unswallowed_prefix);
+                        burst_items.push(ScanBurstItem {
+                            en_char: en_no_caps,
+                            en_typed,
+                            th_char,
+                            is_top_row_digit,
+                            swallowed: true,
+                        });
+                    }
                     continue;
                 }
 
@@ -692,12 +1150,89 @@ unsafe fn run_worker_loop(
                 if let Some((en_char, th_char)) =
                     translate_key_pair(vk, scan, shift, caps_lock, hkl_en, hkl_th, &engine.mapper)
                 {
+                    let en_no_caps = if caps_lock {
+                        translate_key_pair(vk, scan, shift, false, hkl_en, hkl_th, &engine.mapper)
+                            .map(|(e, _)| e)
+                            .unwrap_or(en_char)
+                    } else {
+                        en_char
+                    };
                     let is_top_row_digit = (0x30..=0x39).contains(&vk) && !shift;
+
+                    // Guard 1: If Pimpid just issued a programmatic layout switch (<250ms ago) and the target app
+                    // (e.g. Chrome/Electron) hasn't processed `WM_INPUTLANGCHANGEREQUEST` yet, immediately fix the lagging key!
+                    if let Some((sw_instant, expected_lang)) = last_prog_switch {
+                        if sw_instant.elapsed() < Duration::from_millis(250) {
+                            if active_lang != expected_lang {
+                                let leaked_bs = match active_lang {
+                                    Lang::English => 1,
+                                    Lang::Thai => {
+                                        let mut cell = ThaiCell::default();
+                                        let d = merge_thai_cell(
+                                            engine.last_thai_char(),
+                                            th_char,
+                                            engine.active_sequence_rule(),
+                                            &mut cell,
+                                        );
+                                        d.max(0) as usize
+                                    }
+                                };
+                                let repl_char = match expected_lang {
+                                    Lang::English => en_char,
+                                    Lang::Thai => th_char,
+                                };
+                                let lag_act = CorrectionAction {
+                                    target_lang: expected_lang,
+                                    backspaces: leaked_bs,
+                                    replacement_text: repl_char.to_string(),
+                                    original_text: String::new(),
+                                    is_manual: true,
+                                    is_undo: false,
+                                };
+                                apply_correction_atomic(&lag_act, fg, focus, hkl_en, hkl_th);
+                                active_lang = expected_lang;
+                            } else {
+                                last_prog_switch = None;
+                            }
+                        } else {
+                            last_prog_switch = None;
+                        }
+                    }
+
+                    // Guard 2: Rapid barcode scanner burst while ALREADY on English layout must never auto-switch to Thai!
+                    if active_lang == Lang::English {
+                        if dt_ms <= 45 {
+                            en_fast_streak = en_fast_streak.saturating_add(1);
+                            if en_fast_streak >= 3 {
+                                engine.mark_manual_only();
+                            }
+                        } else {
+                            en_fast_streak = 1;
+                        }
+                    } else {
+                        en_fast_streak = 0;
+                    }
+
                     if let Some(act) =
                         engine.on_printable_key(active_lang, en_char, th_char, is_top_row_digit)
                     {
                         apply_correction_atomic(&act, fg, focus, hkl_en, hkl_th);
+                        last_prog_switch = Some((Instant::now(), act.target_lang));
+                        unswallowed_prefix.clear();
                         maybe_notify_correction(&engine, host_hwnd, &act);
+                    } else if active_lang == Lang::Thai {
+                        if engine.key_count() <= 1 {
+                            unswallowed_prefix.clear();
+                        }
+                        unswallowed_prefix.push(ScanBurstItem {
+                            en_char: en_no_caps,
+                            en_typed: en_char,
+                            th_char,
+                            is_top_row_digit,
+                            swallowed: false,
+                        });
+                    } else {
+                        unswallowed_prefix.clear();
                     }
                     CAN_SHIFT_BACKSPACE.store(engine.can_manual_or_undo(), Ordering::Relaxed);
                 }
@@ -943,9 +1478,10 @@ unsafe fn apply_correction_atomic(
 ) {
     let lshift_held = LSHIFT_DOWN.load(Ordering::Relaxed);
     let rshift_held = RSHIFT_DOWN.load(Ordering::Relaxed);
+    let gshift_held = GSHIFT_DOWN.load(Ordering::Relaxed);
 
     let mut inputs: Vec<INPUT> =
-        Vec::with_capacity((act.backspaces + act.replacement_text.len() + 4) * 2);
+        Vec::with_capacity((act.backspaces + act.replacement_text.len() + 6) * 2);
 
     // 1. Temporarily lift physical Shift so `VK_BACK` doesn't delete selection or trigger app Shift+Backspace
     if lshift_held {
@@ -953,6 +1489,9 @@ unsafe fn apply_correction_atomic(
     }
     if rshift_held {
         inputs.push(vk_input(VK_RSHIFT, true));
+    }
+    if gshift_held {
+        inputs.push(vk_input(VK_SHIFT, true));
     }
 
     // 2. Backspaces for actual displayed character count
@@ -981,6 +1520,9 @@ unsafe fn apply_correction_atomic(
     }
     if rshift_held && RSHIFT_DOWN.load(Ordering::Relaxed) {
         inputs.push(vk_input(VK_RSHIFT, false));
+    }
+    if gshift_held && GSHIFT_DOWN.load(Ordering::Relaxed) {
+        inputs.push(vk_input(VK_SHIFT, false));
     }
 
     if !inputs.is_empty() {
