@@ -40,35 +40,18 @@ impl FullTrieNode {
     }
 }
 
-struct SuffixEntry {
-    chars: Vec<char>,
-    valid: bool,
-    dist: [Vec<f64>; 2],
-}
-
-impl SuffixEntry {
-    fn new(chars: Vec<char>, tolerance: usize) -> Self {
-        let len = chars.len() + tolerance + 1;
-        Self {
-            chars,
-            valid: true,
-            dist: [vec![f64::MAX; len], vec![f64::MAX; len]],
-        }
-    }
-
-    #[inline]
-    fn reset(&mut self) {
-        self.valid = true;
-        self.dist[0].fill(f64::MAX);
-        self.dist[1].fill(f64::MAX);
-    }
+struct SuffixMeta {
+    char_offset: u32,
+    char_len: u16,
+    active_gen: u32,
+    dist_offset: u32,
 }
 
 struct FuzzyTrieNode {
     key: char,
     children: Vec<(char, u32)>,
     suffixes: Vec<u32>,
-    valid: bool,
+    active_gen: u32,
     dist: [f64; 2],
 }
 
@@ -78,7 +61,7 @@ impl FuzzyTrieNode {
             key,
             children: Vec::new(),
             suffixes: Vec::new(),
-            valid: true,
+            active_gen: 0,
             dist: [f64::MAX, f64::MAX],
         }
     }
@@ -95,14 +78,19 @@ impl FuzzyTrieNode {
 }
 
 /// Asymmetric Incremental Language Filter:
-/// - When `allow_error == true` (active language): uses Hybrid Trie + Suffix Rolling-Row Weighted Levenshtein DP with pruning.
-/// - When `allow_error == false` (opposite language): uses exact prefix/word matching on `full_nodes`, optionally with Memoized DP compound word composition (`composable == true` for Thai).
+/// - When `allow_error == true` (active language): uses Hybrid Trie + Flat-Arena Suffix Rolling-Row
+///   Weighted Levenshtein DP with generation-stamped O(1) reset and branch pruning.
+/// - When `allow_error == false` (opposite language): uses exact prefix/word matching on `full_nodes`,
+///   optionally with Memoized DP compound word composition (`composable == true` for Thai).
 pub struct WordFilter {
     max_depth: usize,
     tolerance: usize,
     full_nodes: Vec<FullTrieNode>,
     fuzzy_nodes: Vec<FuzzyTrieNode>,
-    suffixes: Vec<SuffixEntry>,
+    suffixes: Vec<SuffixMeta>,
+    suffix_chars: Vec<char>,
+    suffix_dist: [Vec<f64>; 2],
+    current_gen: u32,
 
     // Per-word buffer state
     raw_input: Vec<char>,
@@ -126,6 +114,9 @@ impl WordFilter {
             full_nodes: vec![FullTrieNode::new()],
             fuzzy_nodes: vec![FuzzyTrieNode::new('\0')],
             suffixes: Vec::new(),
+            suffix_chars: Vec::new(),
+            suffix_dist: [Vec::new(), Vec::new()],
+            current_gen: 0,
             raw_input: Vec::with_capacity(32),
             lower_chars: Vec::with_capacity(32),
             buffer_offset: 0,
@@ -176,7 +167,7 @@ impl WordFilter {
         }
         self.full_nodes[cur as usize].is_word = true;
 
-        // 2. Insert into Hybrid Fuzzy Trie (depth <= max_depth) + SuffixEntry
+        // 2. Insert into Hybrid Fuzzy Trie (depth <= max_depth) + Flat Suffix Arena
         let split = chars.len().min(self.max_depth);
         let mut fcur = 0u32;
         for &c in &chars[..split] {
@@ -188,9 +179,24 @@ impl WordFilter {
             }
             fcur = child_id;
         }
+
+        let tail = &chars[split..];
+        let char_offset = self.suffix_chars.len() as u32;
+        let char_len = tail.len() as u16;
+        self.suffix_chars.extend_from_slice(tail);
+
+        let dist_offset = self.suffix_dist[0].len() as u32;
+        let dist_slots = tail.len() + self.tolerance + 1;
+        self.suffix_dist[0].resize(dist_offset as usize + dist_slots, f64::MAX);
+        self.suffix_dist[1].resize(dist_offset as usize + dist_slots, f64::MAX);
+
         let sfx_id = self.suffixes.len() as u32;
-        self.suffixes
-            .push(SuffixEntry::new(chars[split..].to_vec(), self.tolerance));
+        self.suffixes.push(SuffixMeta {
+            char_offset,
+            char_len,
+            active_gen: 0,
+            dist_offset,
+        });
         self.fuzzy_nodes[fcur as usize].suffixes.push(sfx_id);
         true
     }
@@ -206,6 +212,7 @@ impl WordFilter {
         self.full_nodes[cur as usize].is_word
     }
 
+    /// O(1) generation-stamped reset: avoids touching 90,000+ suffix buffers between words.
     pub fn reset(&mut self) {
         self.raw_input.clear();
         self.lower_chars.clear();
@@ -218,15 +225,18 @@ impl WordFilter {
         self.exact_distance = f64::MAX;
         self.best_distance = f64::MAX;
 
-        for node in &mut self.fuzzy_nodes {
-            node.valid = true;
-            node.dist = [f64::MAX, f64::MAX];
+        self.current_gen = self.current_gen.wrapping_add(1);
+        if self.current_gen == 0 {
+            for node in &mut self.fuzzy_nodes {
+                node.active_gen = 0;
+            }
+            for sfx in &mut self.suffixes {
+                sfx.active_gen = 0;
+            }
+            self.current_gen = 1;
         }
-        self.fuzzy_nodes[0].dist[0] = 0.0;
-
-        for sfx in &mut self.suffixes {
-            sfx.reset();
-        }
+        self.fuzzy_nodes[0].active_gen = self.current_gen;
+        self.fuzzy_nodes[0].dist = [0.0, f64::MAX];
     }
 
     #[inline]
@@ -295,6 +305,7 @@ impl WordFilter {
         let len = self.lower_chars.len();
         let curr = len & 1;
         let prev = 1 - curr;
+        let gen = self.current_gen;
 
         self.exact_distance = f64::MAX;
         self.best_distance = f64::MAX;
@@ -307,17 +318,19 @@ impl WordFilter {
             };
 
         let root_dist = self.fuzzy_nodes[0].dist[curr];
-        let root_children: Vec<(char, u32)> = self.fuzzy_nodes[0].children.clone();
-        for (_, child_id) in root_children {
-            if self.fuzzy_nodes[child_id as usize].valid {
+        let root_children_len = self.fuzzy_nodes[0].children.len();
+        for c_i in 0..root_children_len {
+            let child_id = self.fuzzy_nodes[0].children[c_i].1 as usize;
+            if len == 1 || self.fuzzy_nodes[child_id].active_gen == gen {
                 self.calculate_node_distance(
-                    child_id as usize,
+                    child_id,
                     0,
                     1,
                     c,
                     len,
                     curr,
                     prev,
+                    gen,
                     root_dist,
                     dist_cfg,
                     mapper,
@@ -342,14 +355,23 @@ impl WordFilter {
         input_len: usize,
         curr: usize,
         prev: usize,
+        gen: u32,
         min_so_far: f64,
         dist_cfg: &DistanceConfig,
         mapper: &LayoutMapper,
     ) -> bool {
         let node_key = self.fuzzy_nodes[node_idx].key;
         let parent_curr = self.fuzzy_nodes[parent_idx].dist[curr];
-        let parent_prev = self.fuzzy_nodes[parent_idx].dist[prev];
-        let self_prev = self.fuzzy_nodes[node_idx].dist[prev];
+        let parent_prev = if input_len == 1 && parent_idx != 0 {
+            f64::MAX
+        } else {
+            self.fuzzy_nodes[parent_idx].dist[prev]
+        };
+        let self_prev = if input_len == 1 {
+            f64::MAX
+        } else {
+            self.fuzzy_nodes[node_idx].dist[prev]
+        };
 
         let node_curr = if depth > input_len + self.tolerance {
             parent_curr.saturating_add_one()
@@ -370,50 +392,79 @@ impl WordFilter {
         self.fuzzy_nodes[node_idx].dist[curr] = node_curr;
         let min_dist = min_so_far.min(node_curr);
 
-        let has_suffixes = !self.fuzzy_nodes[node_idx].suffixes.is_empty();
+        let sfx_len = self.fuzzy_nodes[node_idx].suffixes.len();
+        let has_suffixes = sfx_len > 0;
         let mut node_valid = !has_suffixes;
 
         if has_suffixes {
-            let sfx_len = self.fuzzy_nodes[node_idx].suffixes.len();
+            let (first_half, second_half) = self.suffix_dist.split_at_mut(1);
+            let (curr_arena, prev_arena) = if curr == 0 {
+                (&mut first_half[0], &mut second_half[0])
+            } else {
+                (&mut second_half[0], &mut first_half[0])
+            };
+
             for s_i in 0..sfx_len {
                 let sfx_id = self.fuzzy_nodes[node_idx].suffixes[s_i] as usize;
-                if !self.suffixes[sfx_id].valid {
+                let sfx = &mut self.suffixes[sfx_id];
+                if input_len > 1 && sfx.active_gen != gen {
                     continue;
                 }
-                let sfx = &mut self.suffixes[sfx_id];
-                let mut row_min = min_dist;
-                sfx.dist[curr][0] = node_curr;
-                sfx.dist[prev][0] = self_prev;
 
-                let tail_len = sfx.chars.len();
+                let tail_len = sfx.char_len as usize;
+                let char_base = sfx.char_offset as usize;
+                let dist_base = sfx.dist_offset as usize;
+                let sfx_chars = &self.suffix_chars[char_base..char_base + tail_len];
+                let curr_row = &mut curr_arena[dist_base..=dist_base + tail_len];
+                let prev_row = &mut prev_arena[dist_base..=dist_base + tail_len];
+
+                let mut row_min = min_dist;
+                curr_row[0] = node_curr;
+                prev_row[0] = self_prev;
+
                 let mut i = 1usize;
-                while i <= tail_len && depth + i <= input_len + self.tolerance {
-                    let sc = sfx.chars[i - 1];
-                    let val = if c == sc {
-                        sfx.dist[prev][i - 1]
-                    } else {
-                        let sub_cost = Self::change_cost(c, sc, dist_cfg, mapper);
-                        let ins = sfx.dist[curr][i - 1].saturating_add_one();
-                        let sub = if sfx.dist[prev][i - 1] == f64::MAX {
+                if input_len == 1 {
+                    while i <= tail_len && depth + i <= 1 + self.tolerance {
+                        let sc = sfx_chars[i - 1];
+                        let val = if c == sc {
                             f64::MAX
                         } else {
-                            sfx.dist[prev][i - 1] + sub_cost
+                            curr_row[i - 1].saturating_add_one()
                         };
-                        let del = sfx.dist[prev][i].saturating_add_one();
-                        ins.min(sub).min(del)
-                    };
-                    sfx.dist[curr][i] = val;
-                    row_min = row_min.min(val);
-                    i += 1;
+                        curr_row[i] = val;
+                        row_min = row_min.min(val);
+                        i += 1;
+                    }
+                } else {
+                    while i <= tail_len && depth + i <= input_len + self.tolerance {
+                        let sc = sfx_chars[i - 1];
+                        let prev_diag = prev_row[i - 1];
+                        let val = if c == sc {
+                            prev_diag
+                        } else {
+                            let sub_cost = Self::change_cost(c, sc, dist_cfg, mapper);
+                            let ins = curr_row[i - 1].saturating_add_one();
+                            let sub = if prev_diag == f64::MAX {
+                                f64::MAX
+                            } else {
+                                prev_diag + sub_cost
+                            };
+                            let del = prev_row[i].saturating_add_one();
+                            ins.min(sub).min(del)
+                        };
+                        curr_row[i] = val;
+                        row_min = row_min.min(val);
+                        i += 1;
+                    }
                 }
                 while i <= tail_len {
-                    let val = sfx.dist[curr][i - 1].saturating_add_one();
-                    sfx.dist[curr][i] = val;
+                    let val = curr_row[i - 1].saturating_add_one();
+                    curr_row[i] = val;
                     row_min = row_min.min(val);
                     i += 1;
                 }
 
-                let end_dist = sfx.dist[curr][tail_len];
+                let end_dist = curr_row[tail_len];
                 if end_dist < self.exact_distance {
                     self.exact_distance = end_dist;
                 }
@@ -422,8 +473,9 @@ impl WordFilter {
                 }
 
                 let total_word_len = (depth + tail_len) as f64;
-                sfx.valid = row_min < dist_cfg.quota_per_char * total_word_len;
-                node_valid |= sfx.valid;
+                let sfx_valid = row_min < dist_cfg.quota_per_char * total_word_len;
+                sfx.active_gen = if sfx_valid { gen } else { 0 };
+                node_valid |= sfx_valid;
             }
         }
 
@@ -433,7 +485,7 @@ impl WordFilter {
         }
         for c_i in 0..children_count {
             let child_id = self.fuzzy_nodes[node_idx].children[c_i].1 as usize;
-            if self.fuzzy_nodes[child_id].valid {
+            if input_len == 1 || self.fuzzy_nodes[child_id].active_gen == gen {
                 let child_ok = self.calculate_node_distance(
                     child_id,
                     node_idx,
@@ -442,6 +494,7 @@ impl WordFilter {
                     input_len,
                     curr,
                     prev,
+                    gen,
                     min_dist,
                     dist_cfg,
                     mapper,
@@ -450,7 +503,7 @@ impl WordFilter {
             }
         }
 
-        self.fuzzy_nodes[node_idx].valid = node_valid;
+        self.fuzzy_nodes[node_idx].active_gen = if node_valid { gen } else { 0 };
         node_valid
     }
 

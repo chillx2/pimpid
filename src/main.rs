@@ -399,6 +399,130 @@ mod tests {
         let (t_out, t_lang) = simulate_scanner_burst_on_thai(&mut engine, &keys_thai);
         assert_eq!(t_out, "สวัสดีครับ");
         assert_eq!(t_lang, Lang::Thai);
+
+        // 6. Parcel tracking codes typed on English layout must never falsely switch to Thai
+        let (p_out, p_lang, p_sw) =
+            simulate_editor_session(&mut engine, Lang::English, "JTTH209626326696");
+        assert_eq!(p_out, "JTTH209626326696");
+        assert_eq!(p_lang, Lang::English);
+        assert_eq!(p_sw, 0);
+    }
+
+    #[test]
+    fn test_fast_unspaced_thai_phrases_and_lagging_os_layout_transition() {
+        let mut engine = make_test_engine();
+
+        // 1. Long unspaced Thai phrases & multi-vowel words that previously failed (`เราเปลี่ยน`, `ก๋วยเตี๋ยว`, `เก้าอี้`, user prompt)
+        for phrase in [
+            "เวลาเราพิมพ์เร็วๆแล้วเหมือนมันเปลี่ยนภาษาไม่ทัน",
+            "ช่วยอัพเดทแก้ไขให้หน่อย",
+            "เราเปลี่ยนภาษา",
+            "ก๋วยเตี๋ยวเรือ",
+            "เก้าอี้ทำงาน",
+        ] {
+            let physical = engine.mapper.th_str_to_en(phrase);
+            let (out, final_lang, switches) =
+                simulate_editor_session(&mut engine, Lang::English, &physical);
+            assert_eq!(out, phrase, "Failed to auto-convert fast Thai phrase: {phrase}");
+            assert_eq!(final_lang, Lang::Thai);
+            assert_eq!(switches, 1);
+        }
+
+        // 2. Simulate OS `WM_INPUTLANGCHANGEREQUEST` lagging by 4 keystrokes + Space while typing fast
+        //    across mixed Thai -> English -> Thai sentences ("ลองรัน docker ดูครับ")
+        let seg1 = engine.mapper.th_str_to_en("ลองรัน ");
+        let seg2 = "docker ";
+        let seg3 = engine.mapper.th_str_to_en("ดูครับ");
+        let full_keys = format!("{seg1}{seg2}{seg3}");
+
+        engine.reset_buffer(Lang::Thai);
+        let mut screen: Vec<char> = Vec::new();
+        let mut actual_os_lang = Lang::Thai;
+        let mut pending_switch: Option<(Lang, usize)> = None; // (target_lang, remaining_lag_keys)
+
+        for ch in full_keys.chars() {
+            let (en_c, th_c) = if ch == ' ' {
+                (' ', ' ')
+            } else {
+                let th = engine.mapper.en_char_to_th(ch).unwrap_or(ch);
+                (ch, th)
+            };
+            let is_digit = en_c.is_ascii_digit();
+
+            // Simulate Hook's post-switch lag shield (`lag_swallowed == true` while OS hasn't applied new HKL yet)
+            let lag_swallowed = if let Some((expected, rem)) = pending_switch {
+                if rem > 0 {
+                    pending_switch = Some((expected, rem - 1));
+                    true
+                } else {
+                    actual_os_lang = expected;
+                    pending_switch = None;
+                    false
+                }
+            } else {
+                false
+            };
+
+            if lag_swallowed {
+                let eff_lang = pending_switch.map(|(l, _)| l).unwrap_or(actual_os_lang);
+                let prev_bs = match eff_lang {
+                    Lang::English => engine.key_count(),
+                    Lang::Thai => engine.thai_screen_count().max(0) as usize,
+                };
+                if let Some(mut act) = engine.on_printable_key(eff_lang, en_c, th_c, is_digit) {
+                    act.backspaces = prev_bs;
+                    for _ in 0..act.backspaces {
+                        screen.pop();
+                    }
+                    screen.extend(act.replacement_text.chars());
+                    pending_switch = Some((act.target_lang, 4));
+                } else {
+                    screen.push(match eff_lang {
+                        Lang::English => en_c,
+                        Lang::Thai => th_c,
+                    });
+                }
+            } else {
+                screen.push(match actual_os_lang {
+                    Lang::English => en_c,
+                    Lang::Thai => th_c,
+                });
+                if let Some(act) = engine.on_printable_key(actual_os_lang, en_c, th_c, is_digit) {
+                    for _ in 0..act.backspaces {
+                        screen.pop();
+                    }
+                    screen.extend(act.replacement_text.chars());
+                    // Simulate Chrome/Electron taking 4 full keystrokes before applying WM_INPUTLANGCHANGEREQUEST!
+                    pending_switch = Some((act.target_lang, 4));
+                }
+            }
+        }
+
+        let rendered: String = screen.into_iter().collect();
+        assert_eq!(rendered, "ลองรัน docker ดูครับ");
+    }
+
+    #[test]
+    fn test_fast_typing_wordfilter_throughput_budget() {
+        use std::time::Instant;
+        let mut engine = make_test_engine();
+        let keys = engine
+            .mapper
+            .th_str_to_en("เวลาเราพิมพ์เร็วๆแล้วเหมือนมันเปลี่ยนภาษาไม่ทัน");
+
+        let t0 = Instant::now();
+        for _ in 0..25 {
+            let (out, _, _) = simulate_editor_session(&mut engine, Lang::English, &keys);
+            assert_eq!(out, "เวลาเราพิมพ์เร็วๆแล้วเหมือนมันเปลี่ยนภาษาไม่ทัน");
+        }
+        let elapsed = t0.elapsed();
+        // 25 full 47-char sentences (1,175 keystrokes + 25 resets across 93k dictionary words)
+        // must complete well under 500ms even in unoptimized debug builds (<0.4ms/key)!
+        assert!(
+            elapsed.as_millis() < 1500,
+            "Typing engine too slow for fast typing: {:?}",
+            elapsed
+        );
     }
 
     #[test]

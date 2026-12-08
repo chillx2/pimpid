@@ -80,6 +80,7 @@ pub struct TypingEngine {
     current_cell: ThaiCell,
     before_buffer_thai: char,
     last_thai_char: char,
+    pre_switch_thai_state: (char, ThaiCell),
     thai_screen_count: i32,
     thai_vowels: usize,
     thai_tone_marks: usize,
@@ -183,6 +184,7 @@ impl TypingEngine {
             current_cell: ThaiCell::default(),
             before_buffer_thai: '\0',
             last_thai_char: '\0',
+            pre_switch_thai_state: ('\0', ThaiCell::default()),
             thai_screen_count: 0,
             thai_vowels: 0,
             thai_tone_marks: 0,
@@ -540,10 +542,16 @@ impl TypingEngine {
             return None;
         }
 
-        // Guard: Code/Email/URL tokens on English layout (e.g. snake_case `_`, `@`, `://`)
-        if active_lang == Lang::English && self.config.guards.skip_code_identifiers {
-            let en_buf = self.eng_filter.buffer_str();
-            if en_buf.contains('_') || en_buf.contains('@') || en_buf.contains("://") {
+        // Guard: Code/Email/URL/Parcel-Barcode tokens on English layout
+        if active_lang == Lang::English {
+            if self.config.guards.skip_code_identifiers {
+                let en_buf = self.eng_filter.buffer_str();
+                if en_buf.contains('_') || en_buf.contains('@') || en_buf.contains("://") {
+                    self.manual_only = true;
+                    return None;
+                }
+            }
+            if Self::is_parcel_tracking_sequence(&self.keys) {
                 self.manual_only = true;
                 return None;
             }
@@ -592,12 +600,13 @@ impl TypingEngine {
             }
         }
 
-        if len < self.config.threshold.min_chars || len > self.config.threshold.max_chars {
+        let hard_max = self.config.threshold.max_chars.max(16);
+        if len < self.config.threshold.min_chars || len > hard_max {
             self.detected_lang = active_lang;
             return None;
         }
 
-        // Rule B: Asymmetric Dictionary & Prefix Matching within [min_chars ..= max_chars]
+        // Rule B: Asymmetric Dictionary & Prefix Matching within [min_chars ..= hard_max]
         let th_prefix_close = self.thai_filter.is_close_prefix_match;
         let mut en_prefix_close = self.eng_filter.is_close_prefix_match;
 
@@ -621,7 +630,7 @@ impl TypingEngine {
             return Some(self.build_switch_action(Lang::English, false));
         }
 
-        let max_marks = if len > 3 { 3 } else { 2 };
+        let max_marks = if len <= 3 { 2 } else { (len * 2) / 3 + 1 };
         if self.detected_lang == Lang::English
             && !en_prefix_close
             && th_target_ok
@@ -703,6 +712,16 @@ impl TypingEngine {
     #[inline]
     pub fn last_thai_char(&self) -> char {
         self.last_thai_char
+    }
+
+    #[inline]
+    pub fn current_thai_cell_state(&self) -> (char, ThaiCell) {
+        (self.last_thai_char, self.current_cell)
+    }
+
+    #[inline]
+    pub fn pre_switch_thai_state(&self) -> (char, ThaiCell) {
+        self.pre_switch_thai_state
     }
 
     /// Determines whether a high-speed HID barcode scanner burst captured while on Thai layout
@@ -796,6 +815,7 @@ impl TypingEngine {
 
     fn build_switch_action(&mut self, target_lang: Lang, is_manual: bool) -> CorrectionAction {
         let prev_lang = self.detected_lang;
+        self.pre_switch_thai_state = (self.last_thai_char, self.current_cell);
         let backspaces = match prev_lang {
             Lang::English => self.keys.len(),
             Lang::Thai => self.thai_screen_count.max(0) as usize,
@@ -806,9 +826,14 @@ impl TypingEngine {
             Lang::English => (self.thai_filter.buffer_str(), self.eng_filter.buffer_str()),
         };
 
-        // Compute how many characters the NEW replacement text will occupy on screen (for Undo!)
+        // Compute how many characters the NEW replacement text will occupy on screen (for Undo & WTT state!)
         let applied_screen_chars = match target_lang {
-            Lang::English => replacement_text.chars().count(),
+            Lang::English => {
+                self.last_thai_char = '\0';
+                self.current_cell.reset();
+                self.thai_screen_count = 0;
+                replacement_text.chars().count()
+            }
             Lang::Thai => {
                 let mut cell = ThaiCell::default();
                 let mut last = self.before_buffer_thai;
@@ -820,6 +845,9 @@ impl TypingEngine {
                         last = ch;
                     }
                 }
+                self.last_thai_char = last;
+                self.current_cell = cell;
+                self.thai_screen_count = count;
                 count.max(0) as usize
             }
         };
