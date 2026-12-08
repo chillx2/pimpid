@@ -1,4 +1,4 @@
-﻿use std::ffi::c_void;
+use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
@@ -48,7 +48,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, DestroyIcon, DestroyMenu, DispatchMessageW, DrawIconEx, GetCursorPos,
     GetForegroundWindow, GetGUIThreadInfo, GetMessageW, GetSystemMetrics, GetWindowLongW,
     GetWindowRect, GetWindowThreadProcessId, KillTimer, LoadImageW, MessageBoxW, PostMessageW,
-    PostQuitMessage, RegisterClassW, SetForegroundWindow, SetTimer, SetWindowsHookExW,
+    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetTimer, SetWindowsHookExW,
     TrackPopupMenu, TranslateMessage, UnhookWindowsHookEx, DI_NORMAL, GUITHREADINFO, GWL_STYLE,
     HHOOK, HICON, ICONINFO, IMAGE_ICON, KBDLLHOOKSTRUCT, LLKHF_INJECTED, MB_ICONERROR,
     MB_ICONINFORMATION, MB_OK, MB_YESNO, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG,
@@ -123,6 +123,7 @@ static SWALLOWED_VK_DOWN: [AtomicBool; 256] = [ATOMIC_FALSE; 256];
 static BURST_STREAK: AtomicU32 = AtomicU32::new(0);
 static BURST_LAST_MS: AtomicU32 = AtomicU32::new(0);
 static BURST_SWALLOWING: AtomicBool = AtomicBool::new(false);
+static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
 static HOOK_EPOCH: OnceLock<Instant> = OnceLock::new();
 
 #[derive(Debug, Clone)]
@@ -172,6 +173,22 @@ static UI_STATE: OnceLock<Mutex<UiHostState>> = OnceLock::new();
 
 unsafe impl Send for UiHostState {}
 
+/// Writes panic details to `pimpid-crash.log` next to the exe so crashes are diagnosable.
+fn install_crash_logger(base_dir: &Path) {
+    let path = base_dir.join("pimpid-crash.log");
+    std::panic::set_hook(Box::new(move |info| {
+        use std::io::Write;
+        if let Ok(md) = std::fs::metadata(&path) {
+            if md.len() > 256 * 1024 {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+            let _ = writeln!(f, "[v{}] panic: {}", APP_VERSION, info);
+        }
+    }));
+}
+
 fn send_worker(ev: WorkerEvent) {
     if let Some(lock) = WORKER_TX.get() {
         if let Ok(tx) = lock.lock() {
@@ -212,6 +229,12 @@ pub unsafe fn run_windows_app(base_dir: PathBuf, just_updated_to: Option<String>
     let _ = AVAILABLE_UPDATE.set(Mutex::new(None));
     let _ = UPDATE_CHECK_RESULT.set(Mutex::new(None));
     let _ = UPDATE_APPLY_RESULT.set(Mutex::new(None));
+
+    install_crash_logger(&base_dir);
+    TASKBAR_CREATED_MSG.store(
+        RegisterWindowMessageW(to_wide("TaskbarCreated").as_ptr()),
+        Ordering::Relaxed,
+    );
 
     let hinstance = GetModuleHandleW(null());
     let app_logo_icon = LoadImageW(hinstance, 1 as *const u16, IMAGE_ICON, 48, 48, 0) as HICON;
@@ -284,8 +307,32 @@ pub unsafe fn run_windows_app(base_dir: PathBuf, just_updated_to: Option<String>
     let worker_dir = base_dir.clone();
     thread::Builder::new()
         .name("pimpid-engine".into())
-        .spawn(move || unsafe {
-            run_worker_loop(rx, worker_dir, initial_cfg, worker_hwnd as HWND);
+        .spawn(move || {
+            let mut cfg = Some(initial_cfg);
+            let mut restarts = 0u32;
+            loop {
+                let c = cfg.take().unwrap_or_else(|| AppConfig::load_or_create(&worker_dir));
+                let dir = worker_dir.clone();
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+                    run_worker_loop(&rx, dir, c, worker_hwnd as HWND);
+                }));
+                match r {
+                    Ok(_) => break,
+                    Err(_) => {
+                        // Engine panicked: reset shared hook state and restart the worker instead of dying
+                        BURST_SWALLOWING.store(false, Ordering::Release);
+                        BURST_STREAK.store(0, Ordering::Relaxed);
+                        for f in SWALLOWED_VK_DOWN.iter() {
+                            f.store(false, Ordering::Relaxed);
+                        }
+                        restarts += 1;
+                        if restarts > 200 {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(250));
+                    }
+                }
+            }
         })
         .expect("Failed to spawn pimpid-engine thread");
 
@@ -403,6 +450,13 @@ unsafe extern "system" fn low_level_keyboard_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    match std::panic::catch_unwind(|| unsafe { keyboard_proc_inner(code, wparam, lparam) }) {
+        Ok(r) => r,
+        Err(_) => CallNextHookEx(null_mut(), code, wparam, lparam),
+    }
+}
+
+unsafe fn keyboard_proc_inner(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 && lparam != 0 {
         let kb = &*(lparam as *const KBDLLHOOKSTRUCT);
 
@@ -628,6 +682,13 @@ unsafe extern "system" fn low_level_mouse_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    let _ = std::panic::catch_unwind(|| {
+        mouse_proc_inner(code, wparam);
+    });
+    CallNextHookEx(null_mut(), code, wparam, lparam)
+}
+
+fn mouse_proc_inner(code: i32, wparam: WPARAM) {
     if code >= 0 {
         let msg = wparam as u32;
         if msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN {
@@ -636,7 +697,6 @@ unsafe extern "system" fn low_level_mouse_proc(
             send_worker(WorkerEvent::MouseClick);
         }
     }
-    CallNextHookEx(null_mut(), code, wparam, lparam)
 }
 
 #[derive(Debug, Clone)]
@@ -767,7 +827,7 @@ unsafe fn flush_scanner_burst(
 }
 
 unsafe fn run_worker_loop(
-    rx: Receiver<WorkerEvent>,
+    rx: &Receiver<WorkerEvent>,
     base_dir: PathBuf,
     initial_cfg: AppConfig,
     host_hwnd: HWND,
@@ -2274,6 +2334,19 @@ unsafe extern "system" fn tray_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    match std::panic::catch_unwind(|| unsafe { tray_wnd_proc_inner(hwnd, msg, wparam, lparam) }) {
+        Ok(r) => r,
+        Err(_) => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+unsafe fn tray_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let taskbar_created = TASKBAR_CREATED_MSG.load(Ordering::Relaxed);
+    if taskbar_created != 0 && msg == taskbar_created {
+        // Explorer restarted: tray icon was wiped, re-add it
+        add_or_update_tray_icon(hwnd, true);
+        return 0;
+    }
     match msg {
         WM_TRAYICON => {
             let ev = (lparam as u32) & 0xFFFF;
